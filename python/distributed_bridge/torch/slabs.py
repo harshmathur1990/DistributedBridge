@@ -42,10 +42,11 @@ def start_process_group(device, p2p_batch=0, **init):
     (check_p2p_batch), before any communication, so that a bad value stops every rank alike, and takes effect only once
     the group is up: a failed start leaves the setting as it was. Over NCCL every rank joins the group's first operation
     here (an all-reduce of one element), so that it is not the first scatter's batch_isend_irecv, which as a group's
-    first operation needs every rank of the group; if it fails, the group just created is destroyed again (a start may
-    be retried) and its error raised, or, if destroying the group fails too, that error, with the warm-up's as its
-    context: the group may then still be installed. `init` goes to init_process_group (torchrun's environment when
-    empty). Returns the P2P batch setting."""
+    first operation needs every rank of the group; if it fails, the group just created is destroyed again and its
+    error raised, or, if destroying the group fails too, that error, with the warm-up's as its context. A failed start
+    is not meant to be retried in the same job: PyTorch does not support reinitialising a process group without
+    synchronisation across all ranks, so restart the distributed job. `init` goes to init_process_group (torchrun's
+    environment when empty). Returns the P2P batch setting."""
     global _P2P_BATCH
     backend = "gloo" if device.type == "cpu" else "nccl"
     size = check_p2p_batch(p2p_batch, backend)

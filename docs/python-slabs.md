@@ -59,11 +59,15 @@ validated across nodes.
 ## Starting the process group
 
 `start_process_group(device, p2p_batch=0, **init)` chooses gloo for a CPU device and NCCL for a GPU, and passes `init`
-to `torch.distributed.init_process_group`. The P2P batch setting takes effect only once the group is up (after the
-warm-up below): a start that fails leaves the previous setting in place. Over NCCL it also sets the current device, passes `device_id` (on PyTorch
+to `torch.distributed.init_process_group`. Over NCCL it also sets the current device, passes `device_id` (on PyTorch
 versions that accept it), and performs one all-reduce of a single element. PyTorch requires every rank of a group to
 take part when a `batch_isend_irecv` is the group's first operation; the all-reduce makes sure that a later scatter, in
 which a rank may have nothing to do with some peers, is never the first.
+
+The P2P batch setting takes effect only once the group is up, after the warm-up: a start that fails leaves the previous
+setting in place. If the warm-up fails, the group just created is destroyed and the error raised. Do not retry the start
+in the same job: PyTorch does not support reinitialising a process group without synchronisation across all ranks.
+Restart the distributed job instead.
 
 ## API
 
