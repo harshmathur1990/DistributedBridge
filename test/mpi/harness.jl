@@ -43,27 +43,39 @@ function run_bounded(command::Cmd; timeout::Real)
         output = "(output still held open by a process outside this group)"
     end
     timed_out = isfile(expiry) && strip(read(expiry, String)) == "expired"
-    rm(expiry; force = true)
+    rm(expiry; force = true); rm(expiry * ".claim"; force = true, recursive = true)
     status = timed_out ? :timeout : success(process) ? :ok : :failed
     return status, output
 end
 
 # The case's process group: this wrapper shell, the watchdog in the background and the command beside it (children of
 # the wrapper both, so the command never sees the watchdog as a child of its own). The watchdog reads the supervisor's
-# lifetime pipe (fd 3 here; a background job's stdin would be /dev/null) for at most the limit: if the limit passes
-# it records "expired" in its own file ($1), and either way (limit, or end-of-file when the supervisor is gone) it sends
-# the whole group TERM, then KILL 10 s later; it ignores TERM to survive until the KILL. The wrapper waits for the
-# command alone and exits with its status.
+# lifetime pipe (fd 3 here; a background job's stdin would be /dev/null) for at most the limit. Whether the command
+# ended before the limit is decided once, by an atomic claim (mkdir of $1.claim) that the first of the two takes: the
+# wrapper when the command ends, the watchdog when the limit passes. If the watchdog takes it, it records "expired" in
+# its file ($1) and sends the whole group TERM, then KILL 10 s later (it ignores TERM to survive until the KILL); if the
+# wrapper takes it, it kills and reaps the watchdog and exits with the command's status. When the supervisor is gone
+# (end-of-file), the watchdog ends the group without a claim.
 const _WATCHDOG = raw"""
 expiry=$1 limit=$2; shift 2
 exec 3<&0 </dev/null
 ( trap '' TERM; exec >/dev/null 2>&1
-  read -r -t "$limit" -u 3 _; [ $? -gt 128 ] && echo expired > "$expiry"
+  read -r -t "$limit" -u 3 _
+  if [ $? -gt 128 ]; then
+      mkdir "$expiry.claim" 2>/dev/null || exit 0      # the command ended first
+      echo expired > "$expiry"
+  fi
   kill -TERM 0; sleep 10; kill -KILL 0 ) &
+watchdog=$!
 "$@" 3<&- &
 command=$!
 exec 3<&-
 wait "$command"
+status=$?
+if mkdir "$expiry.claim" 2>/dev/null; then
+    kill -KILL "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null
+fi
+exit "$status"
 """
 
 # every process of the process group `group`
