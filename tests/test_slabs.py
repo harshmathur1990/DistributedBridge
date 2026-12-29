@@ -359,7 +359,8 @@ class SlabTest(unittest.TestCase):
     def test_a_failed_start_keeps_the_batch_setting(self):
         """A process group that fails to start (gloo or NCCL, or the NCCL warm-up) leaves the P2P batch setting as it
         was: a later transfer over a group still up keeps its schedule. A failed warm-up destroys the group it was the
-        first operation of, raising the warm-up's error, so that the start can be retried."""
+        first operation of, raising the warm-up's error, so that the start can be retried; if destroying it fails too,
+        that error is raised, with the warm-up's as its context."""
         import torch.distributed as dist
         from distributed_bridge.torch import slabs
         failed = RuntimeError("no process group")
@@ -397,6 +398,19 @@ class SlabTest(unittest.TestCase):
                 self.assertEqual(destroy.called, warm_up is not None)
                 self.assertEqual(groups, [])
                 self.assertEqual(slabs.p2p_groups([1, 2, 3]), [[1, 2], [3]])
+            groups.clear()      # the retry's group ended; the next start's warm-up and teardown both fail
+            teardown = RuntimeError("the group could not be destroyed")
+            with mock.patch.object(torch.cuda, "set_device"), mock.patch.object(dist, "init_process_group",
+                                                                                side_effect=init), \
+                    mock.patch.object(dist, "destroy_process_group", side_effect=teardown), \
+                    mock.patch.object(torch, "zeros", return_value=torch.empty(1)), \
+                    mock.patch.object(dist, "all_reduce", side_effect=warm_up_fails), \
+                    self.assertRaises(RuntimeError) as raised:
+                slabs.start_process_group(torch.device("cuda", 0), 0)
+            self.assertIs(raised.exception, teardown)
+            self.assertIs(raised.exception.__context__, failed)
+            self.assertEqual(groups, ["up"])        # still installed, as the error says it may be
+            self.assertEqual(slabs.p2p_groups([1, 2, 3]), [[1, 2, 3]])     # the retry's setting, unchanged
 
     @needs_gpus(1)
     def test_one_gpu_rank_warms_up_and_posts_no_transfers(self):
