@@ -81,8 +81,13 @@ def _threads(count):
         torch.set_num_threads(previous)
 
 
-def _torch_dtype(dtype):
-    return torch.from_numpy(np.empty(0, dtype=dtype)).dtype
+def _dtypes(dtype):
+    """The numpy and torch element types of a transfer, the same on every rank (None is not an element type here: numpy
+    would read it as float64 for new buffers but keep an array's own type when converting)."""
+    if dtype is None:
+        raise ValueError("dtype must be an element type (default float32), not None")
+    numpy_dtype = np.dtype(dtype)
+    return numpy_dtype, torch.from_numpy(np.empty(0, dtype=numpy_dtype)).dtype
 
 
 def scatter_slabs(global_value, global_shape, axis, device, dtype=np.float32, copy_threads=None):
@@ -92,6 +97,7 @@ def scatter_slabs(global_value, global_shape, axis, device, dtype=np.float32, co
     if it is not. Rank 0 cuts every destination's slab on the host and sends them in matched P2P batches through
     `device` (p2p_groups); no device holds any of it after the call. Slabs are balanced (partition_range). `copy_threads`
     raises torch's CPU threads on rank 0 while it cuts the slabs."""
+    dtype, torch_dtype = _dtypes(dtype)
     rank = dist.get_rank()
     world = dist.get_world_size()
     h_global = global_shape[axis]
@@ -99,7 +105,7 @@ def scatter_slabs(global_value, global_shape, axis, device, dtype=np.float32, co
     if rank != 0:
         local_shape = list(global_shape)
         local_shape[axis] = h1 - h0
-        local = torch.empty(tuple(local_shape), dtype=_torch_dtype(dtype), device=device)
+        local = torch.empty(tuple(local_shape), dtype=torch_dtype, device=device)
         run_p2p([dist.P2POp(dist.irecv, local, 0)])
         return local.cpu()
     # the Fortran-ordered array is the C-ordered transpose: a view in the global shape, cut into slabs without copying
@@ -126,6 +132,7 @@ def gather_slabs(local_value, global_shape, axis, device, dtype=np.float32, copy
     `local_value` is this rank's slab (any array convertible to `dtype`, shaped as partition_range gives). Rank 0
     receives the slabs through `device` in matched P2P batches (p2p_groups), releasing each slab's device buffer once it
     is placed; no device holds any of it after the call."""
+    dtype, torch_dtype = _dtypes(dtype)
     rank = dist.get_rank()
     world = dist.get_world_size()
     h_global = global_shape[axis]
@@ -149,7 +156,7 @@ def gather_slabs(local_value, global_shape, axis, device, dtype=np.float32, copy
                 h0, h1 = partition_range(h_global, source, world)
                 local_shape = list(global_shape)
                 local_shape[axis] = h1 - h0
-                parts.append(torch.empty(tuple(local_shape), dtype=_torch_dtype(dtype), device=device))
+                parts.append(torch.empty(tuple(local_shape), dtype=torch_dtype, device=device))
             run_p2p([dist.P2POp(dist.irecv, part, source) for part, source in zip(parts, group)])
             parts.reverse()                     # each slab's device buffer is released once it is placed
             for source in group:

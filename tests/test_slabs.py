@@ -12,6 +12,7 @@ rank's first operation is the warm-up all-reduce of start_process_group.
 GPU tests are skipped without enough GPUs, unless DISTRIBUTED_BRIDGE_REQUIRE_GPUS asks for at least that many, in which
 case they fail. Every run of workers has a hard timeout (tests/harness.py).
 """
+import contextlib
 from datetime import timedelta
 import json
 import os
@@ -75,55 +76,101 @@ def _allocated_bytes(elements, device):
     return size
 
 
-def _worker(rank, world, init_file, output, backend, batch, plan):
+# collectives the slab functions must never call (any of them would change who takes part and when)
+OTHER_COLLECTIVES = ("barrier", "broadcast", "broadcast_object_list", "all_gather", "all_gather_object",
+                     "all_gather_into_tensor", "reduce", "reduce_scatter", "reduce_scatter_tensor", "all_to_all",
+                     "all_to_all_single", "gather", "scatter", "send", "recv")
+
+
+class _Request:
+    """A request of batch_isend_irecv whose wait is recorded."""
+
+    def __init__(self, request, events):
+        self._request, self._events = request, events
+
+    def wait(self, *args, **kwargs):
+        self._events.append("wait")
+        return self._request.wait(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._request, name)
+
+
+def _worker(rank, world, init_file, output, backend, batch, plan, dtype="float32"):
     """Runs the transfers of `plan` ((kind, (shape, axis)), ...) and writes this rank's failures and, per transfer, its
-    dist.batch_isend_irecv calls, each as [(op, peer, elements), ...]."""
+    dist.batch_isend_irecv calls, each as [(op, peer, elements), ...]; its events in order ("batch N" for a batch
+    returning N requests, "wait" per request waited on, the name of any other collective); and, per copy of a tensor to
+    the host, how many of the receive buffers of the transfer were still alive."""
+    import weakref
     import torch.distributed as dist
     from distributed_bridge.partition import partition_range
     from distributed_bridge.torch import gather_slabs, scatter_slabs, start_process_group
 
     device = torch.device("cuda", rank) if backend == "nccl" else torch.device("cpu")
-    calls = []
-    batch_isend_irecv, all_reduce = dist.batch_isend_irecv, dist.all_reduce
+    calls, events, received, alive = [], [], [], []
+    batch_isend_irecv, all_reduce, to_host = dist.batch_isend_irecv, dist.all_reduce, torch.Tensor.cpu
 
     def recording(operations):      # the real transfers, recorded
         calls.append([(op.op.__name__, op.peer, op.tensor.numel()) for op in operations])
-        return batch_isend_irecv(operations)
+        received.extend(weakref.ref(op.tensor) for op in operations if op.op is dist.irecv)
+        requests = batch_isend_irecv(operations)
+        events.append(f"batch {len(requests)}")
+        return [_Request(request, events) for request in requests]
 
     def recording_all_reduce(tensor, *args, **kwargs):
-        calls.append("all_reduce")
+        events.append(f"all_reduce {tensor.numel()} {tensor.device.type}")
         return all_reduce(tensor, *args, **kwargs)
+
+    def recording_to_host(tensor, *args, **kwargs):
+        alive.append(sum(reference() is not None for reference in received))
+        return to_host(tensor, *args, **kwargs)
+
+    def other(name):
+        original = getattr(dist, name)
+
+        def call(*args, **kwargs):
+            events.append(name)
+            return original(*args, **kwargs)
+        return call
 
     failures, transfers, startup = [], [], []
     try:
-        with mock.patch.object(dist, "batch_isend_irecv", recording), \
-                mock.patch.object(dist, "all_reduce", recording_all_reduce):
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch.object(dist, "batch_isend_irecv", recording))
+            patches.enter_context(mock.patch.object(dist, "all_reduce", recording_all_reduce))
+            patches.enter_context(mock.patch.object(torch.Tensor, "cpu", recording_to_host))
+            for name in OTHER_COLLECTIVES:
+                if hasattr(dist, name):
+                    patches.enter_context(mock.patch.object(dist, name, other(name)))
             start_process_group(device, batch, init_method=f"file://{init_file}", rank=rank, world_size=world,
                                 timeout=timedelta(seconds=TIMEOUT // 2))
-            startup = calls[:]
+            startup = events[:]
             for step, (kind, (shape, axis)) in enumerate(plan):
-                value = np.asfortranarray(np.random.default_rng(step).standard_normal(shape).astype(np.float32))
+                value = np.asfortranarray(np.random.default_rng(step).standard_normal(shape) * 100).astype(dtype)
                 a, b = partition_range(shape[axis], rank, world)
                 expected = np.take(value, np.arange(a, b), axis=axis)
-                first = len(calls)
+                first, first_event = len(calls), len(events)
+                received.clear()
+                alive.clear()
                 if device.type == "cuda":
                     # the peak during the transfer: rank 0 the other ranks' slabs at once, the others their own
                     slabs = range(1, world) if rank == 0 else (rank,)
                     bound = sum(_allocated_bytes(_slab_elements(shape, axis, r, world), device) for r in slabs)
                     torch.cuda.reset_peak_memory_stats(device)
                 if kind == "scatter":
-                    local = scatter_slabs(value if rank == 0 else None, shape, axis, device)
-                    if not (local.device.type == "cpu" and local.is_contiguous()
+                    local = scatter_slabs(value if rank == 0 else None, shape, axis, device, dtype=dtype)
+                    if not (local.device.type == "cpu" and local.is_contiguous() and local.numpy().dtype == dtype
                             and np.array_equal(local.numpy(), expected)):
                         failures.append(f"step {step} scatter {shape}: rank {rank}'s slab differs")
                 else:
-                    gathered = gather_slabs(expected, shape, axis, device)
+                    gathered = gather_slabs(expected, shape, axis, device, dtype=dtype)
                     if rank == 0 and not (gathered.flags.f_contiguous and gathered.shape == shape
-                                          and np.array_equal(gathered, value)):
+                                          and gathered.dtype == dtype and np.array_equal(gathered, value)):
                         failures.append(f"step {step} gather {shape}: the gathered array differs")
                     if rank != 0 and gathered is not None:
                         failures.append(f"step {step} gather {shape}: rank {rank} got an array")
-                transfers.append({"kind": kind, "shape": list(shape), "axis": axis, "calls": calls[first:]})
+                transfers.append({"kind": kind, "shape": list(shape), "axis": axis, "calls": calls[first:],
+                                  "events": events[first_event:], "alive": alive[:]})
                 if device.type == "cuda":
                     if torch.cuda.memory_allocated(device) != 0:
                         failures.append(f"step {step} rank {rank}: {torch.cuda.memory_allocated(device)} bytes left "
@@ -152,23 +199,40 @@ def _sequence_plan(repeats):
 
 @unittest.skipIf(torch is None, "PyTorch is not installed")
 class SlabTest(unittest.TestCase):
-    def _run(self, world, backend="gloo", batch=0, plan=None):
+    def _run(self, world, backend="gloo", batch=0, plan=None, dtype="float32"):
         """Every rank's failures, and every rank's transfers with their P2P batches."""
         plan = plan or _round_trip_plan()
         with tempfile.TemporaryDirectory() as output:
-            spawn(_worker, (output, backend, batch, plan), world, timeout=TIMEOUT)
+            spawn(_worker, (output, backend, batch, plan, dtype), world, timeout=TIMEOUT)
             data = [json.loads(Path(output, f"rank{r}.json").read_text()) for r in range(world)]
         failures = [f for d in data for f in d["failures"]]
         transfers = [d["transfers"] for d in data]
         if not failures:
             self.assertEqual([len(t) for t in transfers], [len(plan)] * world)
-            # over NCCL every rank's first operation is the warm-up, before any P2P
-            self.assertEqual([d["startup"] for d in data], [["all_reduce"] if backend == "nccl" else []] * world)
+            # over NCCL every rank's first operation is the warm-up (one element on its GPU), before any P2P, and
+            # nothing else
+            self.assertEqual([d["startup"] for d in data], [["all_reduce 1 cuda"] if backend == "nccl" else []] * world)
         return failures, transfers
 
     def assertSchedule(self, transfers, world, groups):
         """Per transfer, rank 0 posts one batch per group of peers, each with the slabs of every peer in the group in the
-        transfer's direction; every other rank one batch with its own slab to or from rank 0."""
+        transfer's direction; every other rank one batch with its own slab to or from rank 0. Every request of a batch
+        is waited on before the next batch or the end of the transfer, and no other collective is called. In a gather,
+        rank 0 releases each receive buffer once it is on the host: at its i-th copy of a group of k, k - i are alive."""
+        for rank in range(world):
+            for transfer in transfers[rank]:
+                events = transfer["events"]
+                i = 0
+                while i < len(events):
+                    self.assertTrue(events[i].startswith("batch "), f"rank {rank}: {events} in the {transfer['kind']}")
+                    n = int(events[i].split()[1])
+                    self.assertEqual(events[i + 1:i + 1 + n], ["wait"] * n, f"rank {rank}: {events}")
+                    i += 1 + n
+                self.assertEqual(sum(e.startswith("batch ") for e in events), len(transfer["calls"]))
+        for transfer in transfers[0]:
+            if transfer["kind"] == "gather":
+                self.assertEqual(transfer["alive"], [n for group in groups for n in range(len(group), 0, -1)],
+                                 f"rank 0's live receive buffers at each copy in the gather of {transfer['shape']}")
         for transfer in transfers[0]:
             shape, axis = transfer["shape"], transfer["axis"]
             op = "isend" if transfer["kind"] == "scatter" else "irecv"
@@ -214,6 +278,20 @@ class SlabTest(unittest.TestCase):
         failures, transfers = self._run(4, plan=plan)
         self.assertEqual(failures, [])
         self.assertSchedule(transfers, 4, [[1, 2, 3]])
+
+    def test_other_element_types(self):
+        """float64 and int32 arrays keep their type and values on every rank (send and receive buffers agree)."""
+        for dtype in ("float64", "int32"):
+            with self.subTest(dtype=dtype):
+                failures, transfers = self._run(3, dtype=dtype)
+                self.assertEqual(failures, [])
+                self.assertSchedule(transfers, 3, [[1, 2]])
+
+    def test_none_is_not_an_element_type(self):
+        from distributed_bridge.torch import gather_slabs, scatter_slabs
+        for function in (scatter_slabs, gather_slabs):
+            with self.subTest(function=function.__name__), self.assertRaises(ValueError):
+                function(np.zeros((2, 3), dtype=np.float32), (2, 3), 1, torch.device("cpu"), dtype=None)
 
     def test_p2p_batch_setting_is_checked(self):
         from distributed_bridge.torch import check_p2p_batch
