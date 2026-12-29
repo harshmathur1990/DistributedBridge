@@ -26,10 +26,52 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         # a command that ignores SIGTERM and prints a failure marker still times out (SIGKILL ends it)
         status, output = run_bounded(`sh -c 'trap "" TERM; echo FAILURE_INJECTED; sleep 3600'`; timeout = 3)
         @test status == :timeout
+        # exit statuses that GNU timeout also uses, and a SIGKILL, before the limit: failures, not timeouts (a deadlock
+        # case must not pass because its worker was killed by something else)
+        for script in ("kill -9 \$\$", "exit 137", "exit 124")
+            @test first(run_bounded(`sh -c $script`; timeout = 60)) == :failed
+        end
+        # a fractional limit is kept, and is reported as a timeout
+        started = time()
+        @test first(run_bounded(`sleep 30`; timeout = 1.5)) == :timeout
+        @test time() - started < 20
+        # a command that waits for all of its child processes (waitpid(-1) until none is left) is not kept waiting by
+        # the harness's own processes
+        if Sys.which("python3") !== nothing
+            drain = "import os, subprocess\nsubprocess.Popen(['sleep', '1'])\nwhile True:\n    try:\n        os.wait()\n" *
+                    "    except ChildProcessError:\n        break\n"
+            started = time()
+            @test first(run_bounded(`python3 -c $drain`; timeout = 60)) == :ok
+            @test time() - started < 20
+        end
         # a launcher that exits while a child it left behind keeps the output open must not block the harness
         started = time()
         status, output = run_bounded(`sh -c 'sleep 3600 & echo launched'`; timeout = 120)
         @test status == :ok
         @test time() - started < 60
+        if Sys.islinux() && Sys.which("timeout") !== nothing && Sys.which("python3") !== nothing
+            # a supervisor killed outright (as by a part timeout): its case's processes are gone within a bounded time
+            mktempdir() do directory
+                pidfile = joinpath(directory, "worker.pid")
+                script = joinpath(directory, "supervisor.jl")
+                write(script, """
+                    include($(repr(joinpath(@__DIR__, "mpi", "harness.jl"))))
+                    run_bounded(`sh -c "echo \\\$\\\$ > $pidfile; exec sleep 3600"`; timeout = 600)
+                    """)
+                # the supervisor's parent never reaps it, so once killed it stays a zombie, which a check of its pid
+                # would take for alive
+                parent_pid = joinpath(directory, "supervisor.pid")
+                keeper = "import subprocess, sys, time\np = subprocess.Popen(sys.argv[2:])\n" *
+                         "open(sys.argv[1], 'w').write(str(p.pid))\ntime.sleep(600)\n"
+                parent = run(`python3 -c $keeper $parent_pid $(Base.julia_cmd()) --startup-file=no $script`; wait = false)
+                @test timedwait(() -> isfile(pidfile) && !isempty(strip(read(pidfile, String))), 120) === :ok
+                worker = parse(Int, strip(read(pidfile, String)))
+                supervisor = parse(Int, strip(read(parent_pid, String)))
+                run(`kill -9 $supervisor`)
+                gone() = !success(pipeline(`kill -0 $worker`; stderr = devnull))
+                @test timedwait(gone, 30) === :ok
+                kill(parent, Base.SIGKILL); wait(parent)
+            end
+        end
     end
 end
