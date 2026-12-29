@@ -39,6 +39,22 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         end
         # a timeout is recognised whatever the command printed last (here a line without its newline)
         @test first(run_bounded(`sh -c 'printf partial; sleep 30'`; timeout = 1)) == :timeout
+        # a command that ends shortly before the limit is not a timeout, however late the supervisor looks: the wrapper
+        # run directly, its end observed only well after the limit
+        for script in ("sleep 0.2", "sleep 0.2; exit 1")
+            expiry = tempname()
+            lifetime = Pipe()
+            Base.link_pipe!(lifetime; reader_supports_async = false, writer_supports_async = true)
+            wrapper = run(pipeline(Cmd(`bash -c $_WATCHDOG _ $expiry 0.5 sh -c $script`; detach = true);
+                                   stdin = lifetime.out, stdout = devnull, stderr = devnull); wait = false)
+            group = getpid(wrapper)
+            close(lifetime.out)
+            sleep(1.5)
+            @test process_exited(wrapper) && wrapper.exitcode == (endswith(script, "exit 1") ? 1 : 0)
+            @test !isfile(expiry)
+            run(pipeline(ignorestatus(`kill -s KILL -- -$group`); stderr = devnull)); close(lifetime.in)
+            rm(expiry * ".claim"; force = true, recursive = true)
+        end
         # a fractional limit is kept, and is reported as a timeout
         started = time()
         @test first(run_bounded(`sleep 30`; timeout = 1.5)) == :timeout
