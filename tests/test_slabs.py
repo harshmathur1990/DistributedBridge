@@ -83,13 +83,13 @@ OTHER_COLLECTIVES = ("barrier", "broadcast", "broadcast_object_list", "all_gathe
 
 
 class _Request:
-    """A request of batch_isend_irecv whose wait is recorded."""
+    """A request of batch_isend_irecv whose wait is recorded with its position in the batch."""
 
-    def __init__(self, request, events):
-        self._request, self._events = request, events
+    def __init__(self, request, events, index):
+        self._request, self._events, self._index = request, events, index
 
     def wait(self, *args, **kwargs):
-        self._events.append("wait")
+        self._events.append(f"wait {self._index}")
         return self._request.wait(*args, **kwargs)
 
     def __getattr__(self, name):
@@ -99,7 +99,7 @@ class _Request:
 def _worker(rank, world, init_file, output, backend, batch, plan, dtype="float32"):
     """Runs the transfers of `plan` ((kind, (shape, axis)), ...) and writes this rank's failures and, per transfer, its
     dist.batch_isend_irecv calls, each as [(op, peer, elements), ...]; its events in order ("batch N" for a batch
-    returning N requests, "wait" per request waited on, the name of any other collective); and, per copy of a tensor to
+    returning N requests, "wait K" for its K-th request waited on, the name of any other collective); and, per copy of a tensor to
     the host, how many of the receive buffers of the transfer were still alive."""
     import weakref
     import torch.distributed as dist
@@ -115,7 +115,7 @@ def _worker(rank, world, init_file, output, backend, batch, plan, dtype="float32
         received.extend(weakref.ref(op.tensor) for op in operations if op.op is dist.irecv)
         requests = batch_isend_irecv(operations)
         events.append(f"batch {len(requests)}")
-        return [_Request(request, events) for request in requests]
+        return [_Request(request, events, index) for index, request in enumerate(requests)]
 
     def recording_all_reduce(tensor, *args, **kwargs):
         events.append(f"all_reduce {tensor.numel()} {tensor.device.type}")
@@ -146,9 +146,13 @@ def _worker(rank, world, init_file, output, backend, batch, plan, dtype="float32
                                 timeout=timedelta(seconds=TIMEOUT // 2))
             startup = events[:]
             for step, (kind, (shape, axis)) in enumerate(plan):
-                value = np.asfortranarray(np.random.default_rng(step).standard_normal(shape) * 100).astype(dtype)
+                reversed_views = dtype == "reversed"        # float32 arrays handed over as reversed views
+                element = "float32" if reversed_views else dtype
+                value = np.asfortranarray(np.random.default_rng(step).standard_normal(shape) * 100).astype(element)
                 a, b = partition_range(shape[axis], rank, world)
                 expected = np.take(value, np.arange(a, b), axis=axis)
+                given_value = value[::-1, ::-1].copy()[::-1, ::-1] if reversed_views else value
+                given_slab = expected[::-1].copy()[::-1] if reversed_views else expected
                 first, first_event = len(calls), len(events)
                 received.clear()
                 alive.clear()
@@ -158,14 +162,14 @@ def _worker(rank, world, init_file, output, backend, batch, plan, dtype="float32
                     bound = sum(_allocated_bytes(_slab_elements(shape, axis, r, world), device) for r in slabs)
                     torch.cuda.reset_peak_memory_stats(device)
                 if kind == "scatter":
-                    local = scatter_slabs(value if rank == 0 else None, shape, axis, device, dtype=dtype)
-                    if not (local.device.type == "cpu" and local.is_contiguous() and local.numpy().dtype == dtype
+                    local = scatter_slabs(given_value if rank == 0 else None, shape, axis, device, dtype=element)
+                    if not (local.device.type == "cpu" and local.is_contiguous() and local.numpy().dtype == element
                             and np.array_equal(local.numpy(), expected)):
                         failures.append(f"step {step} scatter {shape}: rank {rank}'s slab differs")
                 else:
-                    gathered = gather_slabs(expected, shape, axis, device, dtype=dtype)
+                    gathered = gather_slabs(given_slab, shape, axis, device, dtype=element)
                     if rank == 0 and not (gathered.flags.f_contiguous and gathered.shape == shape
-                                          and gathered.dtype == dtype and np.array_equal(gathered, value)):
+                                          and gathered.dtype == element and np.array_equal(gathered, value)):
                         failures.append(f"step {step} gather {shape}: the gathered array differs")
                     if rank != 0 and gathered is not None:
                         failures.append(f"step {step} gather {shape}: rank {rank} got an array")
@@ -226,7 +230,9 @@ class SlabTest(unittest.TestCase):
                 while i < len(events):
                     self.assertTrue(events[i].startswith("batch "), f"rank {rank}: {events} in the {transfer['kind']}")
                     n = int(events[i].split()[1])
-                    self.assertEqual(events[i + 1:i + 1 + n], ["wait"] * n, f"rank {rank}: {events}")
+                    waits = events[i + 1:i + 1 + n]
+                    # every request of the batch waited on exactly once before anything else
+                    self.assertEqual(sorted(waits), sorted(f"wait {k}" for k in range(n)), f"rank {rank}: {events}")
                     i += 1 + n
                 self.assertEqual(sum(e.startswith("batch ") for e in events), len(transfer["calls"]))
         for transfer in transfers[0]:
@@ -286,6 +292,19 @@ class SlabTest(unittest.TestCase):
                 failures, transfers = self._run(3, dtype=dtype)
                 self.assertEqual(failures, [])
                 self.assertSchedule(transfers, 3, [[1, 2]])
+
+    def test_reversed_and_wrongly_shaped_inputs(self):
+        """Arrays with negative strides (reversed views) are accepted on every rank; a slab of the wrong shape raises on
+        its rank before any communication."""
+        failures, _ = self._run(3, plan=(("scatter", ((5, 7, 4), 1)), ("gather", ((5, 7, 4), 1))), dtype="reversed")
+        self.assertEqual(failures, [])
+        from distributed_bridge.torch import gather_slabs
+        import torch.distributed as dist
+        with mock.patch.object(dist, "get_rank", return_value=0), mock.patch.object(dist, "get_world_size",
+                                                                                    return_value=2), \
+                mock.patch.object(dist, "batch_isend_irecv") as transfer, self.assertRaises(ValueError):
+            gather_slabs(np.zeros((5, 3, 4), dtype=np.float32), (5, 7, 4), 1, torch.device("cpu"))
+        transfer.assert_not_called()
 
     def test_none_is_not_an_element_type(self):
         from distributed_bridge.torch import gather_slabs, scatter_slabs

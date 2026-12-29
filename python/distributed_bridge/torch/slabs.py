@@ -90,11 +90,23 @@ def _dtypes(dtype):
     return numpy_dtype, torch.from_numpy(np.empty(0, dtype=numpy_dtype)).dtype
 
 
+def _host_array(value, dtype, shape):
+    """`value` as a numpy array of `dtype`, checked against `shape`, in a layout torch.from_numpy accepts (an array with
+    negative strides, such as a reversed view, is copied; any other is used as it is). Raises before any communication,
+    so a bad argument fails on this rank before its peers wait for it."""
+    array = np.asarray(value, dtype=dtype)
+    if array.shape != tuple(shape):
+        raise ValueError(f"array of shape {array.shape}, expected {tuple(shape)}")
+    if any(stride < 0 for stride in array.strides):
+        array = array.copy(order="K")
+    return array
+
+
 def scatter_slabs(global_value, global_shape, axis, device, dtype=np.float32, copy_threads=None):
     """This rank's slab along `axis` of rank 0's array, as a C-contiguous host tensor on every rank.
 
-    `global_value` (rank 0 only; ignored elsewhere) is an array of `global_shape` in Fortran order, converted to `dtype`
-    if it is not. Rank 0 cuts every destination's slab on the host and sends them in matched P2P batches through
+    `global_value` (rank 0 only; ignored elsewhere) is an array of `global_shape`, ideally in Fortran order (then no copy
+    is made), converted to `dtype` if it is not. Rank 0 cuts every destination's slab on the host and sends them in matched P2P batches through
     `device` (p2p_groups); no device holds any of it after the call. Slabs are balanced (partition_range). `copy_threads`
     raises torch's CPU threads on rank 0 while it cuts the slabs."""
     dtype, torch_dtype = _dtypes(dtype)
@@ -110,7 +122,7 @@ def scatter_slabs(global_value, global_shape, axis, device, dtype=np.float32, co
         return local.cpu()
     # the Fortran-ordered array is the C-ordered transpose: a view in the global shape, cut into slabs without copying
     reverse = tuple(reversed(range(len(global_shape))))
-    whole = torch.from_numpy(np.asarray(global_value, dtype=dtype).T).permute(reverse)
+    whole = torch.from_numpy(_host_array(global_value, dtype, global_shape).T).permute(reverse)
 
     def slab(destination):
         d0, d1 = partition_range(h_global, destination, world)
@@ -129,15 +141,20 @@ def gather_slabs(local_value, global_shape, axis, device, dtype=np.float32, copy
     """Every rank's slab along `axis` assembled on rank 0 as an array of `global_shape` in Fortran order on the host
     (None on the other ranks).
 
-    `local_value` is this rank's slab (any array convertible to `dtype`, shaped as partition_range gives). Rank 0
+    `local_value` is this rank's slab (any array convertible to `dtype`, shaped as partition_range gives; a wrong shape
+    raises ValueError on that rank before it communicates). Rank 0
     receives the slabs through `device` in matched P2P batches (p2p_groups), releasing each slab's device buffer once it
     is placed; no device holds any of it after the call."""
     dtype, torch_dtype = _dtypes(dtype)
     rank = dist.get_rank()
     world = dist.get_world_size()
     h_global = global_shape[axis]
+    h0, h1 = partition_range(h_global, rank, world)
+    local_shape = list(global_shape)
+    local_shape[axis] = h1 - h0
+    local_value = _host_array(local_value, dtype, local_shape)
     if rank != 0:
-        local = torch.from_numpy(np.ascontiguousarray(local_value, dtype=dtype)).to(device)
+        local = torch.from_numpy(np.ascontiguousarray(local_value)).to(device)
         run_p2p([dist.P2POp(dist.isend, local, 0)])
         return None
     reverse = tuple(reversed(range(len(global_shape))))
@@ -149,7 +166,7 @@ def gather_slabs(local_value, global_shape, axis, device, dtype=np.float32, copy
         whole.narrow(axis, h0, h1 - h0).copy_(part)
 
     with _threads(copy_threads):
-        place(0, torch.from_numpy(np.asarray(local_value, dtype=dtype)))
+        place(0, torch.from_numpy(local_value))
         for group in p2p_groups(list(range(1, world))):
             parts = []
             for source in group:
