@@ -1,0 +1,61 @@
+site_name: DistributedBridge
+site_description: Distributed array communication and the coupling of independently parallelised scientific applications
+repo_url: https://github.com/harshmathur1990/DistributedBridge
+edit_uri: blob/main/docs/
+
+docs_dir: docs
+exclude_docs: |
+  requirements.txt
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.footer
+    - toc.follow
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Light mode
+
+nav:
+  - Introduction: index.md
+  - Installation: installation.md
+  - Testing and validation: testing.md
+  - Development: development.md
+  - Design:
+      - Architectural audit and API proposal: design/phase0-audit.md
+      - "Roadmap: Julia first, C second": design/roadmap.md
+      - Audit inventories:
+          - Julia MPI layer: design/phase0/A_julia_mpi.md
+          - Julia–Python transport: design/phase0/B_transport.md
+          - Python distributed code: design/phase0/C_python.md
+          - Launch and test infrastructure: design/phase0/D_infrastructure.md
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - tables
+  - attr_list
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+validation:
+  links:
+    anchors: warn

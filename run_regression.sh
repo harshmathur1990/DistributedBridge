@@ -1,0 +1,76 @@
+#!/bin/bash
+# The complete regression of DistributedBridge: every kind of test, each on a machine that can run it, in parallel. Run
+# it before every commit, push, pull request or release. A change is tested only when every part passes.
+#
+#   part     what                                                                          where
+#   julia    Pkg.test(): the serial Julia suite and the harness checks                     CPU host
+#   mpi      test/mpi/run.jl: every MPI worker on 1-4 ranks, each with a hard timeout      CPU host with MPI
+#   python   tests/ (unittest): the Python package and the multi-process gloo harness      host with PyTorch
+#
+# usage: ./run_regression.sh OUTPUT_DIR [PART...]        (no PART: every part)
+# Each part writes OUTPUT_DIR/<part>.log; the summary at the end lists PASS/FAIL per part, and the exit status is 0
+# only when every requested part passed. A part still running after REGRESSION_PART_TIMEOUT seconds (3600) is killed
+# and fails. Settings come from the environment, or from a file named by REGRESSION_ENV (sourced first). A part runs
+# on this machine unless its host is given; other hosts are reached by ssh and must see the repository at the same path.
+#   REGRESSION_CPU_HOST, REGRESSION_PYTHON_HOST   hosts of the Julia/MPI parts and of the Python part
+#   REGRESSION_JULIA (julia), REGRESSION_PYTHON (python3)   the interpreters there
+#   REGRESSION_CPU_SETUP, REGRESSION_PYTHON_SETUP (true)    shell commands run first on those hosts
+#   REGRESSION_MPI_TIMEOUT (300)                            seconds per MPI case
+set -o nounset -o pipefail
+
+output=${1:?usage: run_regression.sh OUTPUT_DIR [PART...]}; shift
+parts=("$@"); [[ ${#parts[@]} -eq 0 ]] && parts=(julia mpi python)
+[[ -n "${REGRESSION_ENV:-}" ]] && source "${REGRESSION_ENV}"
+repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+mkdir -p "${output}"; output=$(cd "${output}" && pwd)
+
+cpu_host=${REGRESSION_CPU_HOST:-}; cpu_setup=${REGRESSION_CPU_SETUP:-true}; julia=${REGRESSION_JULIA:-julia}
+python_host=${REGRESSION_PYTHON_HOST:-}; python_setup=${REGRESSION_PYTHON_SETUP:-true}
+python=${REGRESSION_PYTHON:-python3}
+part_timeout=${REGRESSION_PART_TIMEOUT:-3600}; mpi_timeout=${REGRESSION_MPI_TIMEOUT:-300}
+
+# run HOST COMMAND: the command in a login shell on HOST, or here when HOST is empty, killed after part_timeout seconds
+run() {
+    local command="command -v timeout >/dev/null || { echo 'no timeout command on this host' >&2; exit 2; }
+        timeout --kill-after=30 ${part_timeout} bash -lc $(printf %q "$2")
+        status=\$?; [[ \$status -eq 124 || \$status -eq 137 ]] && echo 'PART_TIMED_OUT after ${part_timeout} s' >&2
+        exit \$status"
+    if [[ -z "$1" ]]; then bash -lc "${command}"; else ssh -o BatchMode=yes "$1" "bash -lc $(printf %q "${command}")"; fi
+}
+
+part_julia() {
+    run "${cpu_host}" "${cpu_setup}; cd ${repository} && ${julia} --project=. --startup-file=no -e 'using Pkg; Pkg.test()'"
+}
+
+part_mpi() {
+    run "${cpu_host}" "${cpu_setup}; cd ${repository} && ${julia} --project=. --startup-file=no test/mpi/run.jl ${mpi_timeout}"
+}
+
+# the Julia parts share one environment: resolve and precompile it once, before they start in parallel
+if [[ " ${parts[*]} " == *" julia "* || " ${parts[*]} " == *" mpi "* ]]; then
+    echo "preparing the Julia environment -> ${output}/prepare.log"
+    run "${cpu_host}" "${cpu_setup}; cd ${repository} && ${julia} --project=. --startup-file=no \
+        -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'" > "${output}/prepare.log" 2>&1 ||
+        { echo "preparing the Julia environment failed: ${output}/prepare.log" >&2; exit 1; }
+fi
+
+part_python() {
+    run "${python_host}" "${python_setup}; cd ${repository} && PYTHONPATH=${repository}/python \
+        ${python} -m unittest discover -v -s tests"
+}
+
+pids=()        # indexed like parts (bash 3 has no associative arrays)
+for part in "${parts[@]}"; do
+    declare -F "part_${part}" >/dev/null || { echo "unknown part ${part} (julia mpi python)" >&2; exit 2; }
+    echo "starting ${part} -> ${output}/${part}.log"
+    "part_${part}" > "${output}/${part}.log" 2>&1 &
+    pids+=($!)
+done
+failed=0; : > "${output}/summary.txt"
+for i in "${!parts[@]}"; do
+    part=${parts[$i]}
+    if wait "${pids[$i]}"; then result=PASS; else result=FAIL; failed=$((failed+1)); fi
+    printf '%-8s %s  %s\n' "${part}" "${result}" "${output}/${part}.log" | tee -a "${output}/summary.txt"
+done
+[[ ${failed} -eq 0 ]] && echo "REGRESSION_OK" || echo "REGRESSION_FAILED parts=${failed}"
+exit $(( failed > 0 ))

@@ -1,0 +1,56 @@
+# The parts of run_regression.sh that need no GPU and no cluster, on every push and pull request
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  julia:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        julia: ["1.10", "1.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.julia }}
+      - uses: julia-actions/cache@v2
+      - name: julia and mpi parts
+        run: ./run_regression.sh "${RUNNER_TEMP}/regression" julia mpi
+      - if: always()
+        run: tail -n +1 "${RUNNER_TEMP}"/regression/*.log
+
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: install (CPU PyTorch)
+        run: pip install numpy && pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: python part
+        run: ./run_regression.sh "${RUNNER_TEMP}/regression" python
+      - if: always()
+        run: tail -n +1 "${RUNNER_TEMP}"/regression/*.log
+
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r docs/requirements.txt
+      - run: mkdocs build --strict

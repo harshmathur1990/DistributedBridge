@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "distributed-bridge"
+version = "0.1.0.dev0"
+description = "Distributed array communication and the coupling of independently parallelised applications"
+license = { text = "MIT" }
+authors = [{ name = "Harsh Mathur" }]
+requires-python = ">=3.10"
+# the core (partitions, the worker protocol) needs only numpy; distributed_bridge.torch needs PyTorch, which on HPC
+# systems usually comes from the site's own CUDA or ROCm build
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+torch = ["torch>=2.4"]
+
+[project.urls]
+Repository = "https://github.com/harshmathur1990/DistributedBridge"
+
+[tool.setuptools.packages.find]
+include = ["distributed_bridge*"]
