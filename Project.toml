@@ -1,0 +1,18 @@
+name = "DistributedBridge"
+uuid = "64202314-daea-4b2d-9f4c-7f5aafdeda5f"
+version = "0.1.0-DEV"
+authors = ["Harsh Mathur"]
+
+[deps]
+MPI = "da04e1cc-30fd-572f-bb4f-1f8673147195"
+
+[compat]
+MPI = "0.20"
+julia = "1.10"
+
+[extras]
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["TOML", "Test"]
