@@ -13,7 +13,7 @@ shape, bad element type) raises there before that rank communicates, but its pee
 until the process group's timeout or until the job is ended. Check arguments collectively before calling, or end the job
 when one rank fails (as an MPI_Abort would).
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import numpy as np
 import torch
@@ -42,7 +42,8 @@ def start_process_group(device, p2p_batch=0, **init):
     (check_p2p_batch), before any communication, so that a bad value stops every rank alike, and takes effect only once
     the group is up: a failed start leaves the setting as it was. Over NCCL every rank joins the group's first operation
     here (an all-reduce of one element), so that it is not the first scatter's batch_isend_irecv, which as a group's
-    first operation needs every rank of the group. `init` goes to init_process_group (torchrun's environment when
+    first operation needs every rank of the group; if it fails, the group just created is destroyed again (a start may
+    be retried) and its error raised. `init` goes to init_process_group (torchrun's environment when
     empty). Returns the P2P batch setting."""
     global _P2P_BATCH
     backend = "gloo" if device.type == "cpu" else "nccl"
@@ -55,7 +56,12 @@ def start_process_group(device, p2p_batch=0, **init):
             dist.init_process_group("nccl", device_id=device, **init)
         except TypeError:       # PyTorch versions without device_id
             dist.init_process_group("nccl", **init)
-        dist.all_reduce(torch.zeros(1, device=device))
+        try:
+            dist.all_reduce(torch.zeros(1, device=device))
+        except BaseException:
+            with suppress(Exception):       # the warm-up's error is the one to report
+                dist.destroy_process_group()
+            raise
     _P2P_BATCH = size
     return _P2P_BATCH
 

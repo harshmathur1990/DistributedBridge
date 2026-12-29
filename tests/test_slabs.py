@@ -358,24 +358,44 @@ class SlabTest(unittest.TestCase):
 
     def test_a_failed_start_keeps_the_batch_setting(self):
         """A process group that fails to start (gloo or NCCL, or the NCCL warm-up) leaves the P2P batch setting as it
-        was: a later transfer over a group still up keeps its schedule."""
+        was: a later transfer over a group still up keeps its schedule. A failed warm-up destroys the group it was the
+        first operation of, raising the warm-up's error, so that the start can be retried."""
         import torch.distributed as dist
         from distributed_bridge.torch import slabs
         failed = RuntimeError("no process group")
+        groups = []         # the default group as the mocks model it: [] or ["up"]
+
+        def init(*args, **kwargs):
+            if groups:
+                raise RuntimeError("the default process group is already initialised")
+            groups.append("up")
+
+        def warm_up_fails(*args, **kwargs):
+            raise failed
+
         with mock.patch.object(slabs, "_P2P_BATCH", 0):
             with mock.patch.object(dist, "init_process_group", side_effect=failed), self.assertRaises(RuntimeError):
                 slabs.start_process_group(torch.device("cpu"), 1)
             self.assertEqual(slabs.p2p_groups([1, 2, 3]), [[1, 2, 3]])
             with mock.patch.object(dist, "init_process_group"):
                 self.assertEqual(slabs.start_process_group(torch.device("cpu"), 2), 2)
-            for init, warm_up in ((failed, None), (None, failed)):
+            for init_error, warm_up in ((failed, None), (None, warm_up_fails), (None, None)):
                 with mock.patch.object(torch.cuda, "set_device"), \
-                        mock.patch.object(dist, "init_process_group", side_effect=init), \
+                        mock.patch.object(dist, "init_process_group", side_effect=init_error or init), \
+                        mock.patch.object(dist, "destroy_process_group", side_effect=groups.clear) as destroy, \
                         mock.patch.object(torch, "zeros", return_value=torch.empty(1)), \
-                        mock.patch.object(dist, "all_reduce", side_effect=warm_up) as all_reduce, \
-                        self.assertRaises(RuntimeError):
-                    slabs.start_process_group(torch.device("cuda", 0), 0)
+                        mock.patch.object(dist, "all_reduce", side_effect=warm_up) as all_reduce:
+                    if init_error is None and warm_up is None:      # the retry after the failed warm-up starts
+                        self.assertEqual(slabs.start_process_group(torch.device("cuda", 0), 0), 0)
+                        self.assertEqual((groups, slabs.p2p_groups([1, 2, 3])), (["up"], [[1, 2, 3]]))
+                        destroy.assert_not_called()
+                        continue
+                    with self.assertRaises(RuntimeError) as raised:
+                        slabs.start_process_group(torch.device("cuda", 0), 0)
+                self.assertIs(raised.exception, failed)
                 self.assertEqual(all_reduce.called, warm_up is not None)
+                self.assertEqual(destroy.called, warm_up is not None)
+                self.assertEqual(groups, [])
                 self.assertEqual(slabs.p2p_groups([1, 2, 3]), [[1, 2], [3]])
 
     @needs_gpus(1)
