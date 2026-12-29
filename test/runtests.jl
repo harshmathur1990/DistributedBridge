@@ -23,6 +23,9 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         status, output = run_bounded(`$(Base.julia_cmd()) --startup-file=no -e 'sleep(3600)'`; timeout = 5)
         @test status == :timeout
         @test time() - started < 60
+        # a command that ignores SIGTERM and prints a failure marker still times out (SIGKILL ends it)
+        status, output = run_bounded(`sh -c 'trap "" TERM; echo FAILURE_INJECTED; sleep 3600'`; timeout = 3)
+        @test status == :timeout
         # a launcher that exits while a child it left behind keeps the output open must not block the harness
         started = time()
         status, output = run_bounded(`sh -c 'sleep 3600 & echo launched'`; timeout = 120)

@@ -32,7 +32,8 @@ function run_bounded(command::Cmd; timeout::Real)
         timedwait(() -> process_exited(process), 10; pollint = 0.2) === :timed_out && _signal(group, "KILL")
     end
     wait(process)
-    timed_out |= gnu_timeout && process.exitcode in (124, 137)
+    # GNU timeout exits 124 after SIGTERM worked; when it had to send SIGKILL to the group it is killed with it
+    timed_out |= gnu_timeout && (process.exitcode in (124, 137) || process.termsignal == 9)
     _signal(group, "KILL")               # the rest of the group, if any
     if timedwait(() -> istaskdone(reader), 10; pollint = 0.2) === :ok
         output = fetch(reader)
