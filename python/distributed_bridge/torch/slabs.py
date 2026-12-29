@@ -7,6 +7,11 @@ posts its transfers to all peers in one batch (`dist.batch_isend_irecv`) and eve
 Posting one batch per peer instead hung the first scatter of an 8-node job over NCCL (Libfabric/CXI), every rank waiting
 in its receive until the NCCL watchdog fired; that schedule is tested (tests/test_slabs.py). During a transfer rank 0's
 device holds the slabs of every other rank at once, and no device holds any of it after the call.
+
+Failures: the functions add no communication of their own to agree on errors. An argument rejected on one rank (wrong
+shape, bad element type) raises there before that rank communicates, but its peers still enter their transfers and wait
+until the process group's timeout or until the job is ended. Check arguments collectively before calling, or end the job
+when one rank fails (as an MPI_Abort would).
 """
 from contextlib import contextmanager
 
@@ -91,13 +96,14 @@ def _dtypes(dtype):
 
 
 def _host_array(value, dtype, shape):
-    """`value` as a numpy array of `dtype`, checked against `shape`, in a layout torch.from_numpy accepts (an array with
-    negative strides, such as a reversed view, is copied; any other is used as it is). Raises before any communication,
-    so a bad argument fails on this rank before its peers wait for it."""
+    """`value` as a numpy array of `dtype`, checked against `shape`, in a layout torch.from_numpy accepts: an array with
+    negative strides (a reversed view) or strides that are not whole elements (a field of a packed record) is copied,
+    any other is used as it is. The check raises on this rank before it communicates; its peers are not told (see the
+    module's notes on failures)."""
     array = np.asarray(value, dtype=dtype)
     if array.shape != tuple(shape):
         raise ValueError(f"array of shape {array.shape}, expected {tuple(shape)}")
-    if any(stride < 0 for stride in array.strides):
+    if any(stride < 0 or stride % array.itemsize for stride in array.strides):
         array = array.copy(order="K")
     return array
 

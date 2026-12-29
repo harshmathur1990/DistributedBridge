@@ -147,12 +147,21 @@ def _worker(rank, world, init_file, output, backend, batch, plan, dtype="float32
             startup = events[:]
             for step, (kind, (shape, axis)) in enumerate(plan):
                 reversed_views = dtype == "reversed"        # float32 arrays handed over as reversed views
-                element = "float32" if reversed_views else dtype
+                element = "float32" if dtype in ("reversed", "packed") else dtype
                 value = np.asfortranarray(np.random.default_rng(step).standard_normal(shape) * 100).astype(element)
                 a, b = partition_range(shape[axis], rank, world)
                 expected = np.take(value, np.arange(a, b), axis=axis)
                 given_value = value[::-1, ::-1].copy()[::-1, ::-1] if reversed_views else value
                 given_slab = expected[::-1].copy()[::-1] if reversed_views else expected
+                if dtype == "packed":       # float32 fields of packed records: strides that are not whole elements
+                    element = "float32"
+                    value = value.astype(element) if value.dtype != element else value
+                    expected = np.take(value, np.arange(a, b), axis=axis)
+                    def packed(array):
+                        records = np.zeros(array.shape, dtype=np.dtype([("flag", "u1"), ("x", "<f4")], align=False))
+                        records["x"] = array
+                        return records["x"]
+                    given_value, given_slab = packed(value), packed(expected)
                 first, first_event = len(calls), len(events)
                 received.clear()
                 alive.clear()
@@ -294,10 +303,13 @@ class SlabTest(unittest.TestCase):
                 self.assertSchedule(transfers, 3, [[1, 2]])
 
     def test_reversed_and_wrongly_shaped_inputs(self):
-        """Arrays with negative strides (reversed views) are accepted on every rank; a slab of the wrong shape raises on
-        its rank before any communication."""
-        failures, _ = self._run(3, plan=(("scatter", ((5, 7, 4), 1)), ("gather", ((5, 7, 4), 1))), dtype="reversed")
-        self.assertEqual(failures, [])
+        """Arrays with negative strides (reversed views) or strides that are not whole elements (fields of packed
+        records) are accepted on every rank; a slab of the wrong shape raises on its rank before any communication."""
+        for layout in ("reversed", "packed"):     # negative strides; strides that are not whole elements
+            with self.subTest(layout=layout):
+                failures, _ = self._run(3, plan=(("scatter", ((5, 7, 4), 1)), ("gather", ((5, 7, 4), 1))),
+                                        dtype=layout)
+                self.assertEqual(failures, [])
         from distributed_bridge.torch import gather_slabs
         import torch.distributed as dist
         with mock.patch.object(dist, "get_rank", return_value=0), mock.patch.object(dist, "get_world_size",

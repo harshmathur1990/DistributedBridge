@@ -80,3 +80,5 @@ which a rank may have nothing to do with some peers, is never the first.
 - Slabs are balanced; caller-chosen slab sizes are not supported yet.
 - Only the default process group is used.
 - One array per call; several arrays are transferred one after the other.
+- No agreement on errors: an argument rejected on one rank raises there, while its peers wait in their transfers until
+  the process group times out or the job is ended. Check arguments collectively first, or end the job on failure.
