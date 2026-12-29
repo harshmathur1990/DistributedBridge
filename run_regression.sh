@@ -15,14 +15,16 @@
 # on this machine unless its host is given; other hosts are reached by ssh and must see the repository at the same path.
 #   REGRESSION_CPU_HOST, REGRESSION_PYTHON_HOST   hosts of the Julia/MPI parts and of the Python part
 #   REGRESSION_JULIA (julia), REGRESSION_PYTHON (python3)   the interpreters there
-#   REGRESSION_CPU_SETUP, REGRESSION_PYTHON_SETUP (true)    shell commands run first on those hosts
+#   REGRESSION_CPU_SETUP, REGRESSION_PYTHON_SETUP (true)    shell commands run first on those hosts (with errexit)
 #   REGRESSION_MPI_TIMEOUT (300)                            seconds per MPI case
 set -o nounset -o pipefail
 
 output=${1:?usage: run_regression.sh OUTPUT_DIR [PART...]}; shift
 parts=("$@"); [[ ${#parts[@]} -eq 0 ]] && parts=(julia mpi python)
+# the site file and the setup commands run with errexit: any failing command in them stops the regression
 if [[ -n "${REGRESSION_ENV:-}" ]]; then
-    source "${REGRESSION_ENV}" || { echo "REGRESSION_ENV=${REGRESSION_ENV} could not be sourced" >&2; exit 2; }
+    [[ -r "${REGRESSION_ENV}" ]] || { echo "REGRESSION_ENV=${REGRESSION_ENV} cannot be read" >&2; exit 2; }
+    set -o errexit; source "${REGRESSION_ENV}"; set +o errexit
 fi
 repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 mkdir -p "${output}"; output=$(cd "${output}" && pwd)
@@ -62,23 +64,23 @@ run() {
 }
 
 part_julia() {
-    run "${cpu_host}" "${cpu_setup} && cd ${repository} && ${julia} --project=. --startup-file=no -e 'using Pkg; Pkg.test()'"
+    run "${cpu_host}" "set -e; ${cpu_setup}; set +e; cd ${repository} && ${julia} --project=. --startup-file=no -e 'using Pkg; Pkg.test()'"
 }
 
 part_mpi() {
-    run "${cpu_host}" "${cpu_setup} && cd ${repository} && ${julia} --project=. --startup-file=no test/mpi/run.jl ${mpi_timeout}"
+    run "${cpu_host}" "set -e; ${cpu_setup}; set +e; cd ${repository} && ${julia} --project=. --startup-file=no test/mpi/run.jl ${mpi_timeout}"
 }
 
 # the Julia parts share one environment: resolve and precompile it once, before they start in parallel
 if [[ " ${parts[*]} " == *" julia "* || " ${parts[*]} " == *" mpi "* ]]; then
     echo "preparing the Julia environment -> ${output}/prepare.log"
-    run "${cpu_host}" "${cpu_setup} && cd ${repository} && ${julia} --project=. --startup-file=no \
+    run "${cpu_host}" "set -e; ${cpu_setup}; set +e; cd ${repository} && ${julia} --project=. --startup-file=no \
         -e 'using Pkg; Pkg.instantiate(); Pkg.precompile(); println(Sys.BINDIR, \" Julia \", VERSION)'" > "${output}/prepare.log" 2>&1 ||
         { echo "preparing the Julia environment failed: ${output}/prepare.log" >&2; exit 1; }
 fi
 
 part_python() {
-    run "${python_host}" "${python_setup} && cd ${repository} && ${python} -c 'import sys; print(sys.executable, sys.version)' &&
+    run "${python_host}" "set -e; ${python_setup}; set +e; cd ${repository} && ${python} -c 'import sys; print(sys.executable, sys.version)' &&
         DISTRIBUTED_BRIDGE_REQUIRE_TORCH=1 PYTHONPATH=${repository}/python ${python} -m unittest discover -v -s tests"
 }
 

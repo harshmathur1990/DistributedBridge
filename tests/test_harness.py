@@ -1,5 +1,11 @@
-"""The multi-process harness: gloo ranks that finish, a rank that fails and a deadlock, each reported within bounds."""
+"""The multi-process harness: gloo ranks that finish, a rank that fails and a deadlock, each reported within bounds.
+
+The negative cases leave a marker file just before the deliberate failure or hang, so a failure during start-up (import,
+rendezvous) cannot pass for them.
+"""
 import os
+from pathlib import Path
+import tempfile
 import time
 import unittest
 
@@ -22,16 +28,20 @@ def _sum_over_ranks(rank, world, init_file):
     dist.destroy_process_group()
 
 
-def _last_rank_fails(rank, world, init_file):
+def _last_rank_fails(rank, world, init_file, markers):
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
+    dist.barrier()
     if rank == world - 1:
+        Path(markers, "failure_injected").touch()
         raise RuntimeError("injected failure")
     dist.barrier()
 
 
-def _deadlock(rank, world, init_file):
+def _deadlock(rank, world, init_file, markers):
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
+    dist.barrier()
     if rank == 0:
+        Path(markers, "stall_reached").touch()
         dist.recv(torch.zeros(1), src=1)
     else:
         time.sleep(3600)
@@ -45,16 +55,20 @@ class HarnessTest(unittest.TestCase):
                 spawn(_sum_over_ranks, world=world, timeout=120)
 
     def test_a_failed_rank_ends_the_others(self):
-        started = time.monotonic()
-        with self.assertRaises(WorkerFailed):
-            spawn(_last_rank_fails, world=3, timeout=120)
-        self.assertLess(time.monotonic() - started, 100)
+        with tempfile.TemporaryDirectory() as markers:
+            started = time.monotonic()
+            with self.assertRaises(WorkerFailed):
+                spawn(_last_rank_fails, args=(markers,), world=3, timeout=120)
+            self.assertLess(time.monotonic() - started, 100)
+            self.assertTrue(Path(markers, "failure_injected").exists(), "failed before the injected failure")
 
     def test_a_deadlock_is_killed(self):
-        started = time.monotonic()
-        with self.assertRaises(WorkersTimedOut):
-            spawn(_deadlock, world=2, timeout=10)
-        self.assertLess(time.monotonic() - started, 60)
+        with tempfile.TemporaryDirectory() as markers:
+            started = time.monotonic()
+            with self.assertRaises(WorkersTimedOut):
+                spawn(_deadlock, args=(markers,), world=2, timeout=30)
+            self.assertLess(time.monotonic() - started, 90)
+            self.assertTrue(Path(markers, "stall_reached").exists(), "timed out before the deadlock was reached")
 
 
 if __name__ == "__main__":

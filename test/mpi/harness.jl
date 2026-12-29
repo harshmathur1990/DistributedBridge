@@ -4,22 +4,35 @@
     run_bounded(command; timeout) -> (status, output)
 
 Runs `command` with stdout and stderr captured. `status` is `:ok` (exit 0), `:failed` (any other exit) or `:timeout`:
-after `timeout` seconds the process gets SIGTERM, and SIGKILL 10 s later. The command runs in its own process group
-(session), and whatever of that group is still running when the command ends or is killed (ranks that outlive their
-launcher) is killed with it. Output still held open by a process that left the group is waited for at most 10 s.
+after `timeout` seconds the process gets SIGTERM, and SIGKILL 10 s later. The command runs in its own process group,
+and whatever of that group is still running when the command ends (ranks that outlive their launcher) is killed with
+it. Output still held open by a process that left the group is waited for at most 10 s.
+
+Where GNU `timeout` exists (Linux), it enforces the limit: it puts the command in its own process group and signals
+that group, and it also does so when it is itself terminated, so the limit holds even if this Julia process dies first
+(for example when the regression's part timeout ends it). Elsewhere the command is detached into its own session and
+this function enforces the limit.
 """
 function run_bounded(command::Cmd; timeout::Real)
+    gnu_timeout = Sys.islinux() && Sys.which("timeout") !== nothing
+    # either way the first process is the leader of a new process group, so its pid is the group id
+    command = gnu_timeout ?
+        Cmd(Cmd(["timeout", "--kill-after=10", string(ceil(Int, timeout)), command.exec...]); env = command.env,
+            dir = command.dir) :
+        Cmd(command; detach = true)
     pipe = Pipe()
-    process = run(pipeline(ignorestatus(Cmd(command; detach = true)); stdout = pipe, stderr = pipe); wait = false)
-    group = getpid(process)              # detach: the process starts a new session, so its pid is the group id
+    process = run(pipeline(ignorestatus(command); stdout = pipe, stderr = pipe); wait = false)
+    group = getpid(process)
     close(pipe.in)
     reader = @async read(pipe, String)
-    timed_out = timedwait(() -> process_exited(process), timeout; pollint = 0.2) === :timed_out
+    # GNU timeout ends by itself; the margin only guards against it hanging
+    timed_out = timedwait(() -> process_exited(process), timeout + (gnu_timeout ? 30 : 0); pollint = 0.2) === :timed_out
     if timed_out
         _signal(group, "TERM")
         timedwait(() -> process_exited(process), 10; pollint = 0.2) === :timed_out && _signal(group, "KILL")
     end
     wait(process)
+    timed_out |= gnu_timeout && process.exitcode in (124, 137)
     _signal(group, "KILL")               # the rest of the group, if any
     if timedwait(() -> istaskdone(reader), 10; pollint = 0.2) === :ok
         output = fetch(reader)
