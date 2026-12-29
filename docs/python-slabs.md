@@ -25,13 +25,16 @@ gathered = gather_slabs(result, shape, axis, device)   # rank 0: an array of `sh
 | | Rank 0 | Other ranks |
 |---|---|---|
 | `scatter_slabs` input | array of the global shape, Fortran (column-major) order, on the host | ignored (pass `None`) |
-| `scatter_slabs` result | its own slab, C-contiguous host tensor | its own slab, C-contiguous host tensor |
+| `scatter_slabs` result | its own slab, C-contiguous host tensor with its own storage (a copy) | its own slab, C-contiguous host tensor |
 | `gather_slabs` input | its own slab (any array of the slab's shape) | its own slab |
 | `gather_slabs` result | new host array of the global shape, Fortran order | `None` |
 
 Fortran order on rank 0 matches what a Julia or Fortran program sends, so the array goes out or comes in without a
 transposing copy. Slabs are balanced: along an axis of length n over p ranks, the first n mod p ranks own one element
 more (`distributed_bridge.partition_range`). A rank may own an empty slab; it still takes part in every transfer.
+
+Rank 0's slab never shares memory with its input array: the application may overwrite or free the array after the
+scatter.
 
 Arrays are converted to `dtype` (default `float32`) if they are not already. The `device` is the one the transfers go
 through: with NCCL each slab is staged on the GPU for the transfer, and copied back to the host. No device memory is
@@ -56,7 +59,8 @@ validated across nodes.
 ## Starting the process group
 
 `start_process_group(device, p2p_batch=0, **init)` chooses gloo for a CPU device and NCCL for a GPU, and passes `init`
-to `torch.distributed.init_process_group`. Over NCCL it also sets the current device, passes `device_id` (on PyTorch
+to `torch.distributed.init_process_group`. The P2P batch setting takes effect only once the group is up (after the
+warm-up below): a start that fails leaves the previous setting in place. Over NCCL it also sets the current device, passes `device_id` (on PyTorch
 versions that accept it), and performs one all-reduce of a single element. PyTorch requires every rank of a group to
 take part when a `batch_isend_irecv` is the group's first operation; the all-reduce makes sure that a later scatter, in
 which a rank may have nothing to do with some peers, is never the first.

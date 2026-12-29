@@ -1,11 +1,15 @@
 """Slab scatter and gather (distributed_bridge.torch.slabs).
 
 On CPU ranks over gloo: every rank receives exactly its slab of a Fortran-ordered array held by rank 0, and rank 0
-reassembles the slabs into the same array in Fortran order; sizes that do not divide evenly over the ranks; empty slabs.
+reassembles the slabs into the same array in Fortran order; sizes that do not divide evenly over the ranks; empty slabs;
+rank 0's slab unchanged when rank 0 overwrites its array after the scatter, also for the inputs whose slab is already a
+contiguous view (a 1-D array, a C-ordered array cut along its first axis). A failed start leaves the batch setting as it
+was.
 The point-to-point schedule, recorded from the real dist.batch_isend_irecv calls: rank 0 posts its transfers to all
 peers in one batch (one batch per peer hung an 8-node NCCL job), or in batches of k peers over gloo when asked; the
 batch setting is checked before any communication; one rank posts none. With three or more GPUs, the same over NCCL
-with several peers: sequences of transfers repeated, every slab exact, no device memory left after a transfer, and each
+with several peers: sequences of transfers repeated, empty slabs between them, every slab exact, no device memory left
+after a transfer, and each
 rank's peak device memory during a transfer at most its slabs (rank 0: the other ranks' slabs, at once). Over NCCL every
 rank's first operation is the warm-up all-reduce of start_process_group.
 
@@ -32,8 +36,11 @@ except ImportError:  # the core package does not need PyTorch, but run_regressio
         raise
     torch = None
 
-# (global shape, slab axis): arrays of 4 and 3 dimensions cut along an inner and an outer axis; 7 is uneven over 2-4
-CASES = (((6, 5, 7, 4), 2), ((5, 7, 4), 1), ((5, 7, 4, 6), 1), ((3, 2, 5), 1))
+# (global shape, slab axis): arrays of 4 and 3 dimensions cut along an inner and an outer axis; 7 is uneven over 2-4;
+# a 1-D array, whose slabs are contiguous views of it
+CASES = (((6, 5, 7, 4), 2), ((5, 7, 4), 1), ((5, 7, 4, 6), 1), ((3, 2, 5), 1), ((13,), 0))
+# an axis of 2: over 3 or 4 ranks some own empty slabs
+EMPTY = (("scatter", ((3, 2, 5), 1)), ("gather", ((3, 2, 5), 1)))
 # a sequence of transfers as an iterative application repeats it: three arrays out, one or two back; 11 is uneven
 A, B, C = ((6, 9, 11, 5), 2), ((9, 11, 5), 1), ((9, 11, 5, 6), 1)
 SEQUENCES = ((("scatter", A), ("scatter", B), ("gather", C)),
@@ -100,7 +107,8 @@ def _worker(rank, world, init_file, output, backend, batch, plan, dtype="float32
     """Runs the transfers of `plan` ((kind, (shape, axis)), ...) and writes this rank's failures and, per transfer, its
     dist.batch_isend_irecv calls, each as [(op, peer, elements), ...]; its events in order ("batch N" for a batch
     returning N requests, "wait K" for its K-th request waited on, the name of any other collective); and, per copy of a tensor to
-    the host, how many of the receive buffers of the transfer were still alive."""
+    the host, how many of the receive buffers of the transfer were still alive. Rank 0 overwrites its array after each
+    scatter and checks that its slab is unchanged."""
     import weakref
     import torch.distributed as dist
     from distributed_bridge.partition import partition_range
@@ -147,7 +155,7 @@ def _worker(rank, world, init_file, output, backend, batch, plan, dtype="float32
             startup = events[:]
             for step, (kind, (shape, axis)) in enumerate(plan):
                 reversed_views = dtype == "reversed"        # float32 arrays handed over as reversed views
-                element = "float32" if dtype in ("reversed", "packed") else dtype
+                element = "float32" if dtype in ("reversed", "packed", "c_order") else dtype
                 value = np.asfortranarray(np.random.default_rng(step).standard_normal(shape) * 100).astype(element)
                 a, b = partition_range(shape[axis], rank, world)
                 expected = np.take(value, np.arange(a, b), axis=axis)
@@ -162,6 +170,8 @@ def _worker(rank, world, init_file, output, backend, batch, plan, dtype="float32
                         records["x"] = array
                         return records["x"]
                     given_value, given_slab = packed(value), packed(expected)
+                if dtype == "c_order":      # C-ordered arrays: cut along the first axis, a slab is a contiguous view
+                    given_value, given_slab = np.ascontiguousarray(value), np.ascontiguousarray(expected)
                 first, first_event = len(calls), len(events)
                 received.clear()
                 alive.clear()
@@ -175,6 +185,10 @@ def _worker(rank, world, init_file, output, backend, batch, plan, dtype="float32
                     if not (local.device.type == "cpu" and local.is_contiguous() and local.numpy().dtype == element
                             and np.array_equal(local.numpy(), expected)):
                         failures.append(f"step {step} scatter {shape}: rank {rank}'s slab differs")
+                    if rank == 0:       # the array reused after the scatter: rank 0's slab is not a view of it
+                        given_value[...] = 0
+                        if not np.array_equal(local.numpy(), expected):
+                            failures.append(f"step {step} scatter {shape}: rank 0's slab changed with its array")
                 else:
                     gathered = gather_slabs(given_slab, shape, axis, device, dtype=element)
                     if rank == 0 and not (gathered.flags.f_contiguous and gathered.shape == shape
@@ -289,8 +303,7 @@ class SlabTest(unittest.TestCase):
 
     def test_more_ranks_than_slab_elements(self):
         """An axis of 2 over 4 ranks: two ranks own empty slabs and still take part in every transfer."""
-        plan = (("scatter", ((3, 2, 5), 1)), ("gather", ((3, 2, 5), 1)))
-        failures, transfers = self._run(4, plan=plan)
+        failures, transfers = self._run(4, plan=EMPTY)
         self.assertEqual(failures, [])
         self.assertSchedule(transfers, 4, [[1, 2, 3]])
 
@@ -310,6 +323,9 @@ class SlabTest(unittest.TestCase):
                 failures, _ = self._run(3, plan=(("scatter", ((5, 7, 4), 1)), ("gather", ((5, 7, 4), 1))),
                                         dtype=layout)
                 self.assertEqual(failures, [])
+        with self.subTest(layout="c_order"):    # C-ordered: rank 0's slab cut along the first axis is a contiguous view
+            failures, _ = self._run(3, plan=(("scatter", ((8, 3), 0)), ("gather", ((8, 3), 0))), dtype="c_order")
+            self.assertEqual(failures, [])
         from distributed_bridge.torch import gather_slabs
         import torch.distributed as dist
         with mock.patch.object(dist, "get_rank", return_value=0), mock.patch.object(dist, "get_world_size",
@@ -340,6 +356,28 @@ class SlabTest(unittest.TestCase):
             start_process_group(torch.device("cuda", 0), 2)
         init.assert_not_called()
 
+    def test_a_failed_start_keeps_the_batch_setting(self):
+        """A process group that fails to start (gloo or NCCL, or the NCCL warm-up) leaves the P2P batch setting as it
+        was: a later transfer over a group still up keeps its schedule."""
+        import torch.distributed as dist
+        from distributed_bridge.torch import slabs
+        failed = RuntimeError("no process group")
+        with mock.patch.object(slabs, "_P2P_BATCH", 0):
+            with mock.patch.object(dist, "init_process_group", side_effect=failed), self.assertRaises(RuntimeError):
+                slabs.start_process_group(torch.device("cpu"), 1)
+            self.assertEqual(slabs.p2p_groups([1, 2, 3]), [[1, 2, 3]])
+            with mock.patch.object(dist, "init_process_group"):
+                self.assertEqual(slabs.start_process_group(torch.device("cpu"), 2), 2)
+            for init, warm_up in ((failed, None), (None, failed)):
+                with mock.patch.object(torch.cuda, "set_device"), \
+                        mock.patch.object(dist, "init_process_group", side_effect=init), \
+                        mock.patch.object(torch, "zeros", return_value=torch.empty(1)), \
+                        mock.patch.object(dist, "all_reduce", side_effect=warm_up) as all_reduce, \
+                        self.assertRaises(RuntimeError):
+                    slabs.start_process_group(torch.device("cuda", 0), 0)
+                self.assertEqual(all_reduce.called, warm_up is not None)
+                self.assertEqual(slabs.p2p_groups([1, 2, 3]), [[1, 2], [3]])
+
     @needs_gpus(1)
     def test_one_gpu_rank_warms_up_and_posts_no_transfers(self):
         failures, transfers = self._run(1, backend="nccl", plan=_sequence_plan(1))
@@ -354,9 +392,11 @@ class SlabTest(unittest.TestCase):
 
     @needs_gpus(3)
     def test_gpu_ranks_with_every_peer_over_nccl(self):
-        """Three or four GPU ranks: repeated sequences of transfers, uneven slabs, every peer in one batch."""
+        """Three or four GPU ranks: repeated sequences of transfers, uneven slabs, every peer in one batch; between
+        them a round trip in which one or two ranks own empty slabs (zero-element NCCL transfers)."""
         world = min(_gpus(), 4)
-        failures, transfers = self._run(world, backend="nccl", plan=_sequence_plan(3))
+        plan = _sequence_plan(1) + EMPTY + _sequence_plan(1) + EMPTY + _sequence_plan(1)
+        failures, transfers = self._run(world, backend="nccl", plan=plan)
         self.assertEqual(failures, [])
         self.assertSchedule(transfers, world, [list(range(1, world))])
         # rank 0 holds every other rank's slab on its device during a transfer, and nothing more

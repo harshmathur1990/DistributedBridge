@@ -39,22 +39,24 @@ def check_p2p_batch(size, backend):
 
 def start_process_group(device, p2p_batch=0, **init):
     """The default process group for ranks on `device` (gloo on the CPU, NCCL on a GPU). `p2p_batch` is checked first
-    (check_p2p_batch), before any communication, so that a bad value stops every rank alike. Over NCCL every rank joins
-    the group's first operation here (an all-reduce of one element), so that it is not the first scatter's
-    batch_isend_irecv, which as a group's first operation needs every rank of the group. `init` goes to
-    init_process_group (torchrun's environment when empty). Returns the P2P batch setting."""
+    (check_p2p_batch), before any communication, so that a bad value stops every rank alike, and takes effect only once
+    the group is up: a failed start leaves the setting as it was. Over NCCL every rank joins the group's first operation
+    here (an all-reduce of one element), so that it is not the first scatter's batch_isend_irecv, which as a group's
+    first operation needs every rank of the group. `init` goes to init_process_group (torchrun's environment when
+    empty). Returns the P2P batch setting."""
     global _P2P_BATCH
     backend = "gloo" if device.type == "cpu" else "nccl"
-    _P2P_BATCH = check_p2p_batch(p2p_batch, backend)
+    size = check_p2p_batch(p2p_batch, backend)
     if backend == "gloo":
         dist.init_process_group("gloo", **init)
-        return _P2P_BATCH
-    torch.cuda.set_device(device)
-    try:
-        dist.init_process_group("nccl", device_id=device, **init)
-    except TypeError:       # PyTorch versions without device_id
-        dist.init_process_group("nccl", **init)
-    dist.all_reduce(torch.zeros(1, device=device))
+    else:
+        torch.cuda.set_device(device)
+        try:
+            dist.init_process_group("nccl", device_id=device, **init)
+        except TypeError:       # PyTorch versions without device_id
+            dist.init_process_group("nccl", **init)
+        dist.all_reduce(torch.zeros(1, device=device))
+    _P2P_BATCH = size
     return _P2P_BATCH
 
 
@@ -112,9 +114,11 @@ def scatter_slabs(global_value, global_shape, axis, device, dtype=np.float32, co
     """This rank's slab along `axis` of rank 0's array, as a C-contiguous host tensor on every rank.
 
     `global_value` (rank 0 only; ignored elsewhere) is an array of `global_shape`, ideally in Fortran order (then no copy
-    is made), converted to `dtype` if it is not. Rank 0 cuts every destination's slab on the host and sends them in matched P2P batches through
-    `device` (p2p_groups); no device holds any of it after the call. Slabs are balanced (partition_range). `copy_threads`
-    raises torch's CPU threads on rank 0 while it cuts the slabs."""
+    is made), converted to `dtype` if it is not. Rank 0 cuts every destination's slab on the host and sends them in
+    matched P2P batches through `device` (p2p_groups); no device holds any of it after the call. Every rank's slab has
+    storage of its own: rank 0's is a copy, never a view of `global_value`, which may be reused or freed afterwards.
+    Slabs are balanced (partition_range). `copy_threads` raises torch's CPU threads on rank 0 while it cuts the
+    slabs."""
     dtype, torch_dtype = _dtypes(dtype)
     rank = dist.get_rank()
     world = dist.get_world_size()
@@ -132,12 +136,13 @@ def scatter_slabs(global_value, global_shape, axis, device, dtype=np.float32, co
 
     def slab(destination):
         d0, d1 = partition_range(h_global, destination, world)
-        return whole.narrow(axis, d0, d1 - d0).contiguous()
+        return whole.narrow(axis, d0, d1 - d0)
 
     with _threads(copy_threads):
-        local = slab(0)
+        # contiguous() returns a contiguous view itself (a 1-D array, a C-ordered one cut along its first axis)
+        local = slab(0).clone(memory_format=torch.contiguous_format)
         for group in p2p_groups(list(range(1, world))):
-            parts = [slab(destination).to(device) for destination in group]
+            parts = [slab(destination).contiguous().to(device) for destination in group]
             run_p2p([dist.P2POp(dist.isend, part, destination) for part, destination in zip(parts, group)])
             del parts
     return local
