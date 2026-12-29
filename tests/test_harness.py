@@ -1,4 +1,5 @@
 """The multi-process harness: gloo ranks that finish, a rank that fails and a deadlock, each reported within bounds."""
+import os
 import time
 import unittest
 
@@ -7,7 +8,9 @@ from harness import WorkerFailed, WorkersTimedOut, spawn
 try:
     import torch
     import torch.distributed as dist
-except ImportError:  # the core package does not need PyTorch
+except ImportError:  # the core package does not need PyTorch, but run_regression.sh requires it
+    if os.environ.get("DISTRIBUTED_BRIDGE_REQUIRE_TORCH") == "1":
+        raise
     torch = None
 
 

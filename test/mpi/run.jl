@@ -8,19 +8,20 @@ timeout = isempty(ARGS) ? 300 : parse(Float64, ARGS[1])
 workers = joinpath(@__DIR__, "workers")
 mpiexec = MPI.mpiexec()
 
-# (worker, ranks, expected status): stall and failure check that a hang and a dead rank are reported, not waited on
-cases = [[("smoke.jl", r, :ok) for r in 1:4]...,
-         ("stall.jl", 2, :timeout),
-         ("failure.jl", 2, :failed)]
+# (worker, ranks, expected status, marker the output must contain, timeout): stall and failure check that a hang and a
+# dead rank are reported, not waited on; their markers show that the deliberate hang or failure was reached
+cases = [[("smoke.jl", r, :ok, "", timeout) for r in 1:4]...,
+         ("stall.jl", 2, :timeout, "STALL_REACHED", 60),
+         ("failure.jl", 2, :failed, "FAILURE_INJECTED", timeout)]
 
 failed = 0
-for (worker, ranks, expected) in cases
-    limit = expected === :timeout ? 20 : timeout
+for (worker, ranks, expected, marker, limit) in cases
     started = time()
     status, output = run_ranks(mpiexec, joinpath(workers, worker), ranks; timeout = limit)
-    ok = status === expected
+    ok = status === expected && occursin(marker, output)
     global failed += !ok
     println(rpad(worker, 14), " ranks=", ranks, "  ", rpad(status, 8), " expected ", rpad(expected, 8),
+            isempty(marker) ? "" : " marker " * (occursin(marker, output) ? "seen" : "MISSING"),
             ok ? " PASS" : " FAIL", "  ", round(time() - started; digits = 1), " s")
     ok || println(output)
 end

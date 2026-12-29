@@ -6,11 +6,12 @@
 #   julia    Pkg.test(): the serial Julia suite and the harness checks                     CPU host
 #   mpi      test/mpi/run.jl: every MPI worker on 1-4 ranks, each with a hard timeout      CPU host with MPI
 #   python   tests/ (unittest): the Python package and the multi-process gloo harness      host with PyTorch
+#            (PyTorch is required here: without it the part fails instead of skipping the distributed tests)
 #
 # usage: ./run_regression.sh OUTPUT_DIR [PART...]        (no PART: every part)
 # Each part writes OUTPUT_DIR/<part>.log; the summary at the end lists PASS/FAIL per part, and the exit status is 0
 # only when every requested part passed. A part still running after REGRESSION_PART_TIMEOUT seconds (3600) is killed
-# and fails. Settings come from the environment, or from a file named by REGRESSION_ENV (sourced first). A part runs
+# and fails (also when the host cannot be reached: ssh itself is bounded). Settings come from the environment, or from a file named by REGRESSION_ENV (sourced first). A part runs
 # on this machine unless its host is given; other hosts are reached by ssh and must see the repository at the same path.
 #   REGRESSION_CPU_HOST, REGRESSION_PYTHON_HOST   hosts of the Julia/MPI parts and of the Python part
 #   REGRESSION_JULIA (julia), REGRESSION_PYTHON (python3)   the interpreters there
@@ -20,7 +21,9 @@ set -o nounset -o pipefail
 
 output=${1:?usage: run_regression.sh OUTPUT_DIR [PART...]}; shift
 parts=("$@"); [[ ${#parts[@]} -eq 0 ]] && parts=(julia mpi python)
-[[ -n "${REGRESSION_ENV:-}" ]] && source "${REGRESSION_ENV}"
+if [[ -n "${REGRESSION_ENV:-}" ]]; then
+    source "${REGRESSION_ENV}" || { echo "REGRESSION_ENV=${REGRESSION_ENV} could not be sourced" >&2; exit 2; }
+fi
 repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 mkdir -p "${output}"; output=$(cd "${output}" && pwd)
 
@@ -29,34 +32,54 @@ python_host=${REGRESSION_PYTHON_HOST:-}; python_setup=${REGRESSION_PYTHON_SETUP:
 python=${REGRESSION_PYTHON:-python3}
 part_timeout=${REGRESSION_PART_TIMEOUT:-3600}; mpi_timeout=${REGRESSION_MPI_TIMEOUT:-300}
 
-# run HOST COMMAND: the command in a login shell on HOST, or here when HOST is empty, killed after part_timeout seconds
+# bounded LIMIT COMMAND...: COMMAND, sent SIGTERM after LIMIT seconds and SIGKILL 30 s later (needs no timeout command)
+bounded() {
+    local limit=$1; shift
+    "$@" & local pid=$!
+    ( sleep "${limit}" >/dev/null 2>&1 & wait $!; kill -TERM "${pid}" 2>/dev/null && echo "PART_TIMED_OUT after ${limit} s"
+      sleep 30 >/dev/null 2>&1 & wait $!; kill -KILL "${pid}" 2>/dev/null ) 2>/dev/null &
+    local watchdog=$!
+    wait "${pid}"; local status=$?
+    pkill -P "${watchdog}" 2>/dev/null; kill "${watchdog}" 2>/dev/null; wait "${watchdog}" 2>/dev/null
+    return ${status}
+}
+
+# run HOST COMMAND: the command in a login shell on HOST, or here when HOST is empty. On the host, timeout kills the
+# command and everything it started after part_timeout seconds; here, the whole call (ssh included) is bounded a minute
+# later, so an unreachable or stalled host fails the part too.
 run() {
-    local command="command -v timeout >/dev/null || { echo 'no timeout command on this host' >&2; exit 2; }
-        timeout --kill-after=30 ${part_timeout} bash -lc $(printf %q "$2")
+    local command="echo \"host \$(hostname)\"
+        command -v timeout >/dev/null || { echo 'no timeout command on this host' >&2; exit 2; }
+        timeout --kill-after=30 ${part_timeout} bash -lc $(printf %q "set -o pipefail; $2")
         status=\$?; [[ \$status -eq 124 || \$status -eq 137 ]] && echo 'PART_TIMED_OUT after ${part_timeout} s' >&2
         exit \$status"
-    if [[ -z "$1" ]]; then bash -lc "${command}"; else ssh -o BatchMode=yes "$1" "bash -lc $(printf %q "${command}")"; fi
+    if [[ -z "$1" ]]; then
+        bounded $((part_timeout + 60)) bash -lc "${command}"
+    else
+        bounded $((part_timeout + 60)) ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=4 "$1" "bash -lc $(printf %q "${command}")"
+    fi
 }
 
 part_julia() {
-    run "${cpu_host}" "${cpu_setup}; cd ${repository} && ${julia} --project=. --startup-file=no -e 'using Pkg; Pkg.test()'"
+    run "${cpu_host}" "${cpu_setup} && cd ${repository} && ${julia} --project=. --startup-file=no -e 'using Pkg; Pkg.test()'"
 }
 
 part_mpi() {
-    run "${cpu_host}" "${cpu_setup}; cd ${repository} && ${julia} --project=. --startup-file=no test/mpi/run.jl ${mpi_timeout}"
+    run "${cpu_host}" "${cpu_setup} && cd ${repository} && ${julia} --project=. --startup-file=no test/mpi/run.jl ${mpi_timeout}"
 }
 
 # the Julia parts share one environment: resolve and precompile it once, before they start in parallel
 if [[ " ${parts[*]} " == *" julia "* || " ${parts[*]} " == *" mpi "* ]]; then
     echo "preparing the Julia environment -> ${output}/prepare.log"
-    run "${cpu_host}" "${cpu_setup}; cd ${repository} && ${julia} --project=. --startup-file=no \
-        -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'" > "${output}/prepare.log" 2>&1 ||
+    run "${cpu_host}" "${cpu_setup} && cd ${repository} && ${julia} --project=. --startup-file=no \
+        -e 'using Pkg; Pkg.instantiate(); Pkg.precompile(); println(Sys.BINDIR, \" Julia \", VERSION)'" > "${output}/prepare.log" 2>&1 ||
         { echo "preparing the Julia environment failed: ${output}/prepare.log" >&2; exit 1; }
 fi
 
 part_python() {
-    run "${python_host}" "${python_setup}; cd ${repository} && PYTHONPATH=${repository}/python \
-        ${python} -m unittest discover -v -s tests"
+    run "${python_host}" "${python_setup} && cd ${repository} && ${python} -c 'import sys; print(sys.executable, sys.version)' &&
+        DISTRIBUTED_BRIDGE_REQUIRE_TORCH=1 PYTHONPATH=${repository}/python ${python} -m unittest discover -v -s tests"
 }
 
 pids=()        # indexed like parts (bash 3 has no associative arrays)

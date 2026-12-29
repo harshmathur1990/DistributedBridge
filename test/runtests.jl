@@ -23,5 +23,10 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         status, output = run_bounded(`$(Base.julia_cmd()) --startup-file=no -e 'sleep(3600)'`; timeout = 5)
         @test status == :timeout
         @test time() - started < 60
+        # a launcher that exits while a child it left behind keeps the output open must not block the harness
+        started = time()
+        status, output = run_bounded(`sh -c 'sleep 3600 & echo launched'`; timeout = 120)
+        @test status == :ok
+        @test time() - started < 60
     end
 end

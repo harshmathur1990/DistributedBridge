@@ -23,11 +23,13 @@ def spawn(worker, args=(), world=1, timeout=120):
     context = multiprocessing.get_context("spawn")
     with tempfile.TemporaryDirectory() as directory:
         init_file = os.path.join(directory, "rendezvous")
-        processes = [context.Process(target=worker, args=(rank, world, init_file, *args)) for rank in range(world)]
-        for process in processes:
-            process.start()
         deadline = time.monotonic() + timeout
+        processes = []
         try:
+            for rank in range(world):
+                process = context.Process(target=worker, args=(rank, world, init_file, *args))
+                process.start()
+                processes.append(process)
             while any(process.is_alive() for process in processes):
                 failed = [rank for rank, process in enumerate(processes) if process.exitcode not in (None, 0)]
                 if failed:
