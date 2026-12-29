@@ -26,11 +26,19 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         # a command that ignores SIGTERM and prints a failure marker still times out (SIGKILL ends it)
         status, output = run_bounded(`sh -c 'trap "" TERM; echo FAILURE_INJECTED; sleep 3600'`; timeout = 3)
         @test status == :timeout
-        # exit statuses that GNU timeout also uses, and a SIGKILL, before the limit: failures, not timeouts (a deadlock
-        # case must not pass because its worker was killed by something else)
+        # exit statuses 124 and 137 (those of GNU timeout), and a SIGKILL, before the limit: failures, not timeouts (a
+        # deadlock case must not pass because its worker was killed by something else)
         for script in ("kill -9 \$\$", "exit 137", "exit 124")
             @test first(run_bounded(`sh -c $script`; timeout = 60)) == :failed
         end
+        # an external SIGTERM before the limit, to the command or to its whole group, is a failure, even after the
+        # command printed what a deadlock case expects
+        for target in ("\$\$", "0")         # the command's own process, its whole group
+            script = "echo STALL_REACHED; sleep 0.1; kill -TERM $target; sleep 30"
+            @test first(run_bounded(`sh -c $script`; timeout = 60)) == :failed
+        end
+        # a timeout is recognised whatever the command printed last (here a line without its newline)
+        @test first(run_bounded(`sh -c 'printf partial; sleep 30'`; timeout = 1)) == :timeout
         # a fractional limit is kept, and is reported as a timeout
         started = time()
         @test first(run_bounded(`sleep 30`; timeout = 1.5)) == :timeout
@@ -49,7 +57,7 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         status, output = run_bounded(`sh -c 'sleep 3600 & echo launched'`; timeout = 120)
         @test status == :ok
         @test time() - started < 60
-        if Sys.islinux() && Sys.which("timeout") !== nothing && Sys.which("python3") !== nothing
+        if Sys.which("python3") !== nothing
             # a supervisor killed outright (as by a part timeout): its case's processes are gone within a bounded time
             mktempdir() do directory
                 pidfile = joinpath(directory, "worker.pid")
