@@ -5,7 +5,11 @@ and Python packages are released together with the same version number.
 
 ## Unreleased
 
-- Julia package `DistributedBridge` and Python package `distributed-bridge` (no communication operations yet).
+- Python: `partition_range` and `partition_sizes`; `distributed_bridge.torch` with `start_process_group`, `scatter_slabs`
+  and `gather_slabs` (moved from FFNOML's FFNO service, with its all-peer point-to-point schedule), tested on 1-4 gloo
+  ranks and 1-3 NCCL ranks (with empty slabs), with the schedule recorded from the real calls. Rank 0's slab is a copy,
+  never a view of its input array; a failed `start_process_group` leaves the P2P batch setting unchanged.
+- Julia package `DistributedBridge` and Python package `distributed-bridge`.
 - Test harnesses that run MPI programs and multi-process PyTorch workers with a hard timeout, reporting a deadlock or
   a dead rank as a failure.
 - `run_regression.sh` (parts julia, mpi, python), continuous integration, documentation site.

@@ -5,8 +5,9 @@
 #   part     what                                                                          where
 #   julia    Pkg.test(): the serial Julia suite and the harness checks                     CPU host
 #   mpi      test/mpi/run.jl: every MPI worker on 1-4 ranks, each with a hard timeout      CPU host with MPI
-#   python   tests/ (unittest): the Python package and the multi-process gloo harness      host with PyTorch
-#            (PyTorch is required here: without it the part fails instead of skipping the distributed tests)
+#   python   tests/ (unittest): the Python package, partitions, slab scatter/gather over    host with PyTorch
+#            gloo and (with GPUs) NCCL. PyTorch is required here: without it the part fails     (and GPUs)
+#            instead of skipping the distributed tests
 #
 # usage: ./run_regression.sh OUTPUT_DIR [PART...]        (no PART: every part)
 # Each part writes OUTPUT_DIR/<part>.log; the summary at the end lists PASS/FAIL per part, and the exit status is 0
@@ -17,6 +18,8 @@
 #   REGRESSION_JULIA (julia), REGRESSION_PYTHON (python3)   the interpreters there
 #   REGRESSION_CPU_SETUP, REGRESSION_PYTHON_SETUP (true)    shell commands run first on those hosts (with errexit)
 #   REGRESSION_MPI_TIMEOUT (300)                            seconds per MPI case
+#   REGRESSION_PYTHON_GPUS (none)       CUDA devices of the python part (CUDA_VISIBLE_DEVICES); without, GPU tests skip
+#   REGRESSION_REQUIRE_GPUS (0)         the python part fails (instead of skipping) GPU tests that need up to this many
 set -o nounset -o pipefail
 
 output=${1:?usage: run_regression.sh OUTPUT_DIR [PART...]}; shift
@@ -35,6 +38,7 @@ cpu_host=${REGRESSION_CPU_HOST:-}; cpu_setup=${REGRESSION_CPU_SETUP:-true}; juli
 python_host=${REGRESSION_PYTHON_HOST:-}; python_setup=${REGRESSION_PYTHON_SETUP:-true}
 python=${REGRESSION_PYTHON:-python3}
 part_timeout=${REGRESSION_PART_TIMEOUT:-3600}; mpi_timeout=${REGRESSION_MPI_TIMEOUT:-300}
+python_gpus=${REGRESSION_PYTHON_GPUS-}; require_gpus=${REGRESSION_REQUIRE_GPUS:-0}
 
 # bounded LIMIT COMMAND...: COMMAND, sent SIGTERM after LIMIT seconds and SIGKILL 30 s later (needs no timeout command)
 bounded() {
@@ -83,7 +87,8 @@ fi
 
 part_python() {
     run "${python_host}" "set -e; eval $(printf %q "${python_setup}"); set +e; cd ${repository} && ${python} -c 'import sys; print(sys.executable, sys.version)' &&
-        DISTRIBUTED_BRIDGE_REQUIRE_TORCH=1 PYTHONPATH=${repository}/python ${python} -m unittest discover -v -s tests"
+        CUDA_VISIBLE_DEVICES=${python_gpus} DISTRIBUTED_BRIDGE_REQUIRE_TORCH=1 DISTRIBUTED_BRIDGE_REQUIRE_GPUS=${require_gpus} \
+        PYTHONPATH=${repository}/python ${python} -m unittest discover -v -s tests"
 }
 
 pids=()        # indexed like parts (bash 3 has no associative arrays)

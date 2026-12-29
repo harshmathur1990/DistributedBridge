@@ -6,9 +6,9 @@ Python, including domain decomposition, distributed data exchange, persistent co
 redistribution.
 
 !!! warning "Status"
-    No release yet. The library is being extracted from FFNOML, where these operations run in production. This version
-    contains the packages, the test harnesses and the design; the communication operations are added one at a time,
-    each with its tests and documentation. Only what is documented under the reference pages is available.
+    No release yet. The library is being extracted from FFNOML, where these operations run in production. The
+    communication operations are added one at a time, each with its tests and documentation. Available now: the Python
+    [slab scatter and gather](python-slabs.md). Everything else in the design documents is planned, not available.
 
 ## Why a separate library
 
