@@ -19,7 +19,9 @@ block contiguous in the order of its local array. `schedule`:
   needs a buffer of the largest block only.
 
 `buffer`: a `Vector{T}` of at least [`buffer_length`](@ref) elements the root uses for packing, which several plans
-may share (each execution finishes before it returns); `nothing`: the plan allocates its own on the root. The other
+may share (each execution finishes before it returns); `nothing`: the plan allocates its own on the root. The plan
+keeps the `Vector` itself, not its memory: the owner may grow it with `resize!` for another plan. Every execution checks
+that it is still long enough; if it has shrunk, the root aborts the job (the other ranks are already waiting for it). The other
 ranks need none. `threads = true` packs and unpacks on the root with Julia threads (faster for large arrays; each
 execution then allocates its tasks).
 
@@ -103,6 +105,7 @@ function scatter!(local_array::DenseArray{T}, global_array, plan::TransferPlan{T
         return local_array
     end
     _check_global(global_array, plan)
+    _check_buffer(plan)
     me = rank(context)
     if plan.schedule === :batched
         for r in 0:nranks(context)-1
@@ -145,6 +148,7 @@ function gather!(global_array, local_array::DenseArray{T}, plan::TransferPlan{T}
         return global_array
     end
     _check_global(global_array, plan)
+    _check_buffer(plan)
     me = rank(context)
     if plan.schedule === :batched
         for r in 0:nranks(context)-1
@@ -193,6 +197,15 @@ function _check_local(local_array, plan::TransferPlan)
     size(local_array) == plan.local_dims ||
         throw(DimensionMismatch("local array of size $(size(local_array)), not $(plan.local_dims)"))
     return nothing
+end
+
+# Only the root packs, so only it can find its shared buffer shrunk, inside an execution the others have entered: it
+# aborts the job (on more than one process) rather than leave them waiting
+function _check_buffer(plan::TransferPlan)
+    length(plan.buffer) >= buffer_length(plan) && return nothing
+    failure = DimensionMismatch("the root's packing buffer shrank to $(length(plan.buffer)) of $(buffer_length(plan)) elements")
+    abort_on_rank_failure(failure, backtrace(), plan.context; label = "TRANSFER_PLAN_FAILURE")
+    throw(failure)
 end
 
 function _check_global(global_array, plan::TransferPlan{T}) where T

@@ -15,8 +15,8 @@ mpiexec = MPI.mpiexec()
 # other than COMM_WORLD; abort, that a failure inside with_rank_failure_abort ends every rank, also ranks stalled
 # outside MPI; split_abort, also when the failing context has one rank of a larger job; lifecycle, that finalizing one
 # of several contexts leaves the others working, in either order; threads, the thread rules; deferred, the last context
-# closed off the thread that initialized MPI; transfers, scatter and gather plans. Every worker gets the requested rank
-# count as its first argument and runs with 2 Julia threads.
+# closed off the thread that initialized MPI; transfers, scatter and gather plans (transfers_shrunk: a shrunk shared
+# buffer aborts the job). Every worker gets the requested rank count as its first argument and runs with 2 Julia threads.
 cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
          ("stall.jl", 2, :timeout, "STALL_REACHED", 60, String[], nothing),
          ("failure.jl", 2, :failed, "FAILURE_INJECTED", timeout, String[], nothing),
@@ -34,7 +34,8 @@ cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) 
          [("deferred.jl", r, :ok, "DEFERRED_OK ranks=$r mode=$m", timeout, [m], nothing)
           for r in (1, 2) for m in ("explicit", "exit")]...,
          ("abort.jl", 3, :failed, "BRIDGE_RANK_FAILURE rank=2 of 3", 120, ["task"], "ABORT_NOT_REACHED"),
-         [("transfers.jl", r, :ok, "TRANSFERS_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...]
+         [("transfers.jl", r, :ok, "TRANSFERS_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
+         ("transfers_shrunk.jl", 3, :failed, "TRANSFER_PLAN_FAILURE rank=0 of 3", 120, String[], "SHRUNK_NOT_ABORTED")]
 
 failed = 0
 for (worker, ranks, expected, marker, limit, extra, forbidden) in cases

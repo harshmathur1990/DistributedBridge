@@ -62,6 +62,10 @@ g1 = reshape(collect(1.0:96.0), 2, 8, 6); g3 = reshape(collect(1.0:144.0), 8, 6,
 x1 = zeros(local_dims(p2)); x3 = zeros(local_dims(p3))
 scatter!(x1, isroot(context) ? g1 : nothing, p2); scatter!(x3, isroot(context) ? g3 : nothing, p3)
 check(x1 == block(g1, p2, r) && x3 == block(g3, p3, r), "plans with given buffers")
+# a shared buffer grown with resize! for a larger plan keeps serving both (shrunk, see transfers_shrunk.jl)
+isroot(context) && n > 1 && resize!(shared, 2 * length(shared))
+scatter!(x1, isroot(context) ? g1 : nothing, p2)
+check(x1 == block(g1, p2, r), "a grown shared buffer")
 # a buffer too short on the root fails on every rank, none left waiting in the constructor's collectives
 failed = try
     TransferPlan(context, layout, Float64, (2, 8, 6); buffer = isroot(context) ? Vector{Float64}(undef, 3) : nothing)

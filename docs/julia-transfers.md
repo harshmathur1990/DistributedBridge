@@ -31,7 +31,9 @@ the rank's block in the order of its local array, so a non-root rank sends or re
 
 The other ranks need no buffer. `buffer = v` lends the root a `Vector` of at least `buffer_length(plan)` elements for
 packing, which several plans may share: an execution finishes before it returns. `threads = true` packs and unpacks on
-the root with Julia threads, which is faster for large arrays; an execution then allocates its tasks.
+the root with Julia threads, which is faster for large arrays; an execution then allocates its tasks. The plan keeps
+the lent `Vector`, not its memory, so its owner may grow it with `resize!` for another plan; if it has shrunk below the
+plan's need, the root aborts the job at the next execution, since the other ranks are already waiting for it.
 
 Each plan reserves its own MPI tag from the context when it is created. Creating a plan is collective (every rank
 creates the same plans in the same order; a rank that does otherwise makes the creation fail on every rank), and so is
@@ -48,4 +50,5 @@ The serial suite runs both on a serial context, with the decomposed axes at the 
 the argument errors and the tag reservation. `test/mpi/workers/transfers.jl` runs on 1–4 ranks: scatter and gather
 against each rank's block of the global array, for both schedules, Float64 and Int32, threaded and not, the decomposed
 axes at the end and inside, uneven blocks; the dot-product identity; no allocation in an execution after a warm-up;
-plans sharing a buffer; and a buffer too short on the root failing on every rank.
+plans sharing a buffer, also after it was grown; and a buffer too short on the root failing on every rank.
+`transfers_shrunk.jl` shrinks a shared buffer after its plan was created; the root's abort must end the job.
