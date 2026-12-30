@@ -9,8 +9,11 @@ and Python packages are released together with the same version number.
   finalized only by the context that initialized it; `serial_context`; `with_rank_failure_abort`), the collectives
   `barrier`, `broadcast_object`, `broadcast_buffer!`, `global_sum/max/min(!)`, `any_rank`, `all_ranks`,
   `gather_object`, and `CartesianLayout` (FFNOML's near-square grid, x slabs or a given grid, uneven splits, owner and
-  index maps, neighbours at open and periodic edges). Tested serially and on 1-4 MPI ranks, on a split communicator,
-  and with a failing rank.
+  index maps, neighbours at open and periodic edges). MPI is finalized when the last open context closes, if a context
+  initialized it; a context is created, used and finalized only on its own thread (below thread level serialized, the
+  one that initialized MPI); a rank failure aborts the whole job through `COMM_WORLD`. Tested serially and on 1-4 MPI
+  ranks: split communicators, failing ranks (also stalled outside MPI, and on a one-rank context of a larger job),
+  contexts closed in either order, and calls from the wrong thread.
 - Python: `partition_range` and `partition_sizes`; `distributed_bridge.torch` with `start_process_group`, `scatter_slabs`
   and `gather_slabs` (moved from FFNOML's FFNO service, with its all-peer point-to-point schedule), tested on 1-4 gloo
   ranks and 1-3 NCCL ranks (with empty slabs), with the schedule recorded from the real calls. Rank 0's slab is a copy,

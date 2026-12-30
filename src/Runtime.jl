@@ -11,10 +11,11 @@ The processes that communicate, and the communicator they use. Create one with [
 
 A parallel context communicates on a duplicate of the communicator it was given, made once when it is created, so its
 messages can never match those of the application or of another context on the same processes. It frees only that
-duplicate, never the caller's communicator, and finalizes MPI only when it initialized MPI itself.
+duplicate, never the caller's communicator. MPI is finalized only if a context initialized it, and only when the last
+open context is finalized: closing the context that initialized MPI leaves the others working.
 
-MPI calls are made only by the thread that created the context (MPI thread level `funneled` or higher); Julia threads
-may run inside rank-local work between communication calls.
+MPI calls are made only by the thread that created the context, which at thread level `single` or `funneled` must be
+the thread that initialized MPI; Julia threads may run inside rank-local work between communication calls.
 """
 mutable struct Context
     const parallel::Bool
@@ -24,7 +25,14 @@ mutable struct Context
     comm::Union{Nothing,MPI.Comm}
     const owns_mpi::Bool
     const thread::Int
+    open::Bool                  # created by initialize_parallel and not finalized yet
 end
+
+# the contexts of initialize_parallel still open, and whether one that initialized MPI has been finalized: MPI is
+# finalized when both say so
+const _STATE_LOCK = ReentrantLock()
+const _OPEN_CONTEXTS = Ref(0)
+const _FINALIZE_PENDING = Ref(false)
 
 """
     initialize_parallel(; comm = nothing, parallel = true, threadlevel = :funneled, root = 0) -> Context
@@ -51,12 +59,22 @@ function initialize_parallel(; comm::Union{Nothing,MPI.Comm} = nothing, parallel
         MPI.Query_thread() >= required || throw(ArgumentError(
             "MPI was initialized with thread level $(MPI.Query_thread()); $threadlevel is required"))
     end
-    parallel || return Context(false, 0, 1, 0, nothing, owns, Threads.threadid())
-    base = comm === nothing ? MPI.COMM_WORLD : comm
-    size = MPI.Comm_size(base)
-    0 <= root < size || throw(ArgumentError("root $root is outside the communicator of $size ranks"))
-    duplicate = MPI.Comm_dup(base)
-    return Context(true, MPI.Comm_rank(duplicate), size, Int(root), duplicate, owns, Threads.threadid())
+    # below `serialized` only the thread that initialized MPI may call it, and every call of the context comes from the
+    # thread that creates it
+    MPI.Query_thread() >= MPI.THREAD_SERIALIZED || MPI.Is_thread_main() || throw(ArgumentError(
+        "MPI was initialized on another thread at thread level $(MPI.Query_thread()): create the context, and use it, on " *
+        "the thread that initialized MPI"))
+    context = if parallel
+        base = comm === nothing ? MPI.COMM_WORLD : comm
+        size = MPI.Comm_size(base)
+        0 <= root < size || throw(ArgumentError("root $root is outside the communicator of $size ranks"))
+        duplicate = MPI.Comm_dup(base)
+        Context(true, MPI.Comm_rank(duplicate), size, Int(root), duplicate, owns, Threads.threadid(), true)
+    else
+        Context(false, 0, 1, 0, nothing, owns, Threads.threadid(), true)
+    end
+    lock(() -> (_OPEN_CONTEXTS[] += 1), _STATE_LOCK)
+    return context
 end
 
 """
@@ -64,20 +82,32 @@ end
 
 A single-process context that uses no MPI. Every collective on it returns its input, as it would on one rank.
 """
-serial_context() = Context(false, 0, 1, 0, nothing, false, Threads.threadid())
+serial_context() = Context(false, 0, 1, 0, nothing, false, Threads.threadid(), false)
 
 """
     finalize_parallel!(context)
 
-Frees the context's communicator, then finalizes MPI if the context initialized it. Safe to call more than once. Free
+Frees the context's communicator. MPI is finalized when this is the last open context and some context initialized
+MPI (this one or one finalized earlier); otherwise MPI stays initialized for the contexts still open, or for the
+application that initialized it. Call it on the thread that created the context; safe to call more than once. Free
 every other resource that communicates on the context (plans, workers) first.
 """
 function finalize_parallel!(context::Context)
-    if context.comm !== nothing
-        MPI.Initialized() && !MPI.Finalized() && MPI.free(context.comm)
-        context.comm = nothing
+    context.open || return nothing
+    assert_mpi_thread(context)
+    context.comm !== nothing && MPI.Initialized() && !MPI.Finalized() && MPI.free(context.comm)
+    context.comm = nothing
+    context.open = false
+    finalize = lock(_STATE_LOCK) do
+        _OPEN_CONTEXTS[] -= 1
+        context.owns_mpi && (_FINALIZE_PENDING[] = true)
+        _FINALIZE_PENDING[] && _OPEN_CONTEXTS[] == 0
     end
-    context.owns_mpi && MPI.Initialized() && !MPI.Finalized() && MPI.Finalize()
+    if finalize && MPI.Initialized() && !MPI.Finalized()
+        MPI.Is_thread_main() || throw(ArgumentError("MPI must be finalized on the thread that initialized it"))
+        MPI.Finalize()
+        lock(() -> (_FINALIZE_PENDING[] = false), _STATE_LOCK)
+    end
     return nothing
 end
 
@@ -127,10 +157,11 @@ end
 """
     abort_on_rank_failure(exception, backtrace, context; label = "RANK_FAILURE")
 
-Prints the failure at once (`label rank=R of N`, then the error and its backtrace) and, on a context of more than one
-rank, aborts the MPI job: every process of `MPI.COMM_WORLD`, also those outside the context. An exception on one rank
+Prints the failure at once (`label rank=R of N`, then the error and its backtrace) and, when MPI runs more than one
+process, aborts the MPI job: every process of `MPI.COMM_WORLD`, also those outside the context (a failure on a context
+of one rank, split from a larger job, would otherwise leave the other processes waiting in a job-wide collective). An exception on one rank
 otherwise leaves the others waiting in their next collective, and the failing rank waits too in any collective cleanup
-before its error is printed. Call it in a `catch` before any collective cleanup; on a serial context it only prints,
+before its error is printed. Call it in a `catch` before any collective cleanup; in a single-process run it only prints,
 and the caller rethrows.
 
 The abort goes through `MPI.COMM_WORLD`, not the context's communicator: MPICH ends a process stalled outside MPI (in
@@ -141,9 +172,7 @@ function abort_on_rank_failure(exception, backtrace, context::Context; label::Ab
     message = sprint(showerror, exception, backtrace)
     println(stderr, label, " rank=", context.rank, " of ", context.size, "\n", message)
     flush(stderr)
-    if context.parallel && context.size > 1 && context.comm !== nothing && MPI.Initialized() && !MPI.Finalized()
-        MPI.Abort(MPI.COMM_WORLD, 1)
-    end
+    MPI.Initialized() && !MPI.Finalized() && MPI.Comm_size(MPI.COMM_WORLD) > 1 && MPI.Abort(MPI.COMM_WORLD, 1)
     return nothing
 end
 

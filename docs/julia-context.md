@@ -21,21 +21,25 @@ A `Context` is the set of processes that communicate and the communicator they u
 | `serial_context()` | a single-process context that uses no MPI |
 | `rank`, `nranks`, `root`, `isroot`, `isparallel` | this process's rank, the number of ranks, the root rank, whether this is it, whether the context uses MPI |
 | `communicator(context)` | the context's own MPI communicator, for MPI calls the library does not make yet |
-| `finalize_parallel!(context)` | frees the context's communicator; finalizes MPI if the context initialized it |
+| `finalize_parallel!(context)` | frees the context's communicator; finalizes MPI when it closes the last open context and a context initialized MPI |
 
 **Communicator and ownership.** A parallel context duplicates the communicator it is given, once, when it is created,
 and communicates only on that duplicate. Its messages therefore never match messages of the application or of another
-context, even with the same tags. `finalize_parallel!` frees the duplicate and never the caller's communicator. MPI is
-finalized only by the context that initialized it: if the application called `MPI.Init` first, it also calls
-`MPI.Finalize`. Free everything that communicates on a context before finalizing it.
+context, even with the same tags. `finalize_parallel!` frees the duplicate and never the caller's communicator.
+MPI is finalized only if a context initialized it, and only when the last open context is finalized, so closing the
+context that initialized MPI leaves the others working, in whatever order they are closed. If the application called
+`MPI.Init` first, MPI stays initialized and the application calls `MPI.Finalize`. Free everything that communicates on a
+context before finalizing it.
 
 **Root.** `root` is the rank that sends and receives the data of root-based operations (object broadcast and gather
 here; scatter and gather plans later). It is a property of the data movement only: which rank talks to an external
 worker is chosen separately.
 
 **Threads.** MPI is initialized with at least the requested thread level (`:funneled` by default) and is called only
-from the thread that created the context; `assert_mpi_thread(context)` throws on any other thread. Julia threads can
-run rank-local work between communication calls.
+from the thread that created the context: every collective and `finalize_parallel!` throw on any other thread
+(`assert_mpi_thread(context)` checks it). Below thread level `serialized`, MPI allows calls only from the thread that
+initialized it, so a context is created only there (also when the application initialized MPI), and MPI is finalized
+there. Julia threads can run rank-local work between communication calls.
 
 **Failures.** On a multi-rank run, an exception on one rank would leave the others waiting in their next collective.
 
@@ -45,8 +49,10 @@ with_rank_failure_abort(context; label = "MYAPP_RANK_FAILURE") do
 end
 ```
 
-prints `MYAPP_RANK_FAILURE rank=R of N`, the error and its backtrace, and aborts every rank (`MPI.Abort`). On a serial
-context it prints and rethrows. `abort_on_rank_failure(exception, backtrace, context; label)` does the same inside an
+prints `MYAPP_RANK_FAILURE rank=R of N`, the error and its backtrace, and aborts the whole MPI job (`MPI.Abort` on
+`MPI.COMM_WORLD`) whenever MPI runs more than one process, also when the context itself has one rank of a larger job.
+The abort goes through `COMM_WORLD` because MPICH ends a process stalled outside MPI only on an abort of `COMM_WORLD`. In
+a single-process run it prints and rethrows. `abort_on_rank_failure(exception, backtrace, context; label)` does the same inside an
 existing `catch`.
 
 ## Collectives
@@ -110,5 +116,13 @@ edges. The MPI workers (`test/mpi/workers`) run, each with a hard timeout:
   layouts each rank derives on non-square shapes, and the ownership rules on finalization.
 - `split.jl` on 4 ranks: two contexts on the halves of a split `COMM_WORLD`, whose collectives stay within their group,
   with a non-zero root; the caller's communicator still works afterwards.
-- `abort.jl` on 2 and 3 ranks: a failure inside `with_rank_failure_abort` while the other ranks wait in a barrier ends
-  every rank, with the labelled message.
+- `abort.jl`: a failure inside `with_rank_failure_abort` ends every rank, with the labelled message, while the other
+  ranks wait in a barrier (2 and 3 ranks) or outside MPI (2 and 4 ranks).
+- `split_abort.jl` on 4 ranks split 3 + 1: a failure on the one-rank context, whose rank then keeps waiting, still ends
+  the three ranks waiting in a job-wide barrier.
+- `lifecycle.jl` on 1 and 2 ranks: two open contexts, the first of which initialized MPI, closed in either order; the
+  other keeps working, a third opened in between too, and MPI is finalized only with the last.
+- `threads.jl` on 1 and 2 ranks with 2 Julia threads: a collective, a finalization and a new context on another thread
+  are refused.
+
+Every MPI worker runs with 2 Julia threads.
