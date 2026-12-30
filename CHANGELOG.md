@@ -5,6 +5,10 @@ and Python packages are released together with the same version number.
 
 ## Unreleased
 
+- Julia: `TransferPlan` with `scatter!` and `gather!` between the root and the blocks of a `CartesianLayout`, for any two
+  decomposed dimensions of an array; batched or sequential root schedule, one message per rank in rank order; packing
+  buffers shareable between plans; each plan reserves its own MPI tag (contexts check that every rank did the same);
+  no allocation per execution. Tested on 1-4 ranks against the serial reference, with the dot-product identity.
 - Julia: `Context` (`initialize_parallel` on `COMM_WORLD` or a given communicator, which it duplicates and frees; MPI
   finalized only by the context that initialized it; `serial_context`; `with_rank_failure_abort`), the collectives
   `barrier`, `broadcast_object`, `broadcast_buffer!`, `global_sum/max/min(!)`, `any_rank`, `all_ranks`,

@@ -4,7 +4,8 @@
 Distributed array communication for Julia applications, and the Julia side of the coupling to Python workers.
 
 The package is being extracted from FFNOML; see `docs/design/phase0-audit.md` for the planned API. Available: the
-communication [`Context`](@ref), collectives on it, and [`CartesianLayout`](@ref) decompositions.
+communication [`Context`](@ref), collectives on it, [`CartesianLayout`](@ref) decompositions, and
+[`TransferPlan`](@ref) scatter and gather between the root and the ranks.
 """
 module DistributedBridge
 
@@ -16,9 +17,11 @@ export barrier, broadcast_object, broadcast_buffer!, global_sum, global_max, glo
     global_min!, any_rank, all_ranks, gather_object
 export CartesianLayout, global_size, process_grid, coordinates, rank_at, local_ranges, local_size, owner, global_index,
     local_index, neighbour
+export TransferPlan, local_dims, buffer_length, scatter!, gather!
 
 include("Runtime.jl")
 include("Collectives.jl")
 include("Layouts.jl")
+include("Transfers.jl")
 
 end

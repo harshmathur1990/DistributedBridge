@@ -1,0 +1,51 @@
+# Julia: scatter and gather plans
+
+A `TransferPlan` moves an array between the root of a context and its blocks on every rank of a `CartesianLayout`:
+`scatter!` from the root to the ranks, `gather!` back. It is built once and executed many times without allocating.
+
+```julia
+layout = CartesianLayout(context, (nx, ny))
+plan = TransferPlan(context, layout, Float64, (n, nx, ny); axes = (2, 3))   # n values per column
+local_array = zeros(local_dims(plan))                                        # (n, lx, ly) on this rank
+scatter!(local_array, isroot(context) ? global_array : nothing, plan)
+gather!(isroot(context) ? global_array : nothing, local_array, plan)
+```
+
+## The array
+
+`dims` is the global size, and `axes = (ax, ay)` the two dimensions the layout decomposes (`ax < ay`, by default the
+last two; `(dims[ax], dims[ay])` must be the layout's global size). Every other dimension stays whole on every rank, so
+`(n, nx, ny)` fields and `(n, nx, ny, levels)` level stacks, with `axes = (2, 3)`, use the same plan type. Rank `r`'s
+local array has size `local_dims(plan, r)`: `dims` with `lx`, `ly` (its block) in place of `nx`, `ny`. Arrays are dense
+and column-major, of the plan's element type.
+
+## Messages
+
+The root sends to (scatter) or receives from (gather) every other rank in rank order, one message per rank, each holding
+the rank's block in the order of its local array, so a non-root rank sends or receives its local array as it is.
+
+| `schedule` | The root | Its buffer |
+|---|---|---|
+| `:batched` (default) | packs every block, then posts all messages and waits for them | the whole array |
+| `:sequential` | packs and sends (or receives and unpacks) one block at a time, blocking | the largest block |
+
+The other ranks need no buffer. `buffer = v` lends the root a `Vector` of at least `buffer_length(plan)` elements for
+packing, which several plans may share: an execution finishes before it returns. `threads = true` packs and unpacks on
+the root with Julia threads, which is faster for large arrays; an execution then allocates its tasks.
+
+Each plan reserves its own MPI tag from the context when it is created. Creating a plan is collective (every rank
+creates the same plans in the same order; a rank that does otherwise makes the creation fail on every rank), and so is
+executing one. A plan the root cannot build (its buffer too short) fails on every rank, never only on the root.
+
+## Adjoint
+
+The gather is the adjoint of the scatter: summed over the ranks, `⟨scatter(x), y⟩` equals `⟨x, gather(y)⟩` on the
+root. The tests check this identity.
+
+## Tests
+
+The serial suite runs both on a serial context, with the decomposed axes at the end and inside the array, and checks
+the argument errors and the tag reservation. `test/mpi/workers/transfers.jl` runs on 1–4 ranks: scatter and gather
+against each rank's block of the global array, for both schedules, Float64 and Int32, threaded and not, the decomposed
+axes at the end and inside, uneven blocks; the dot-product identity; no allocation in an execution after a warm-up;
+plans sharing a buffer; and a buffer too short on the root failing on every rank.
