@@ -15,7 +15,9 @@ duplicate, never the caller's communicator. MPI is finalized only if a context i
 open context is finalized: closing the context that initialized MPI leaves the others working.
 
 MPI calls are made only by the thread that created the context, which at thread level `single` or `funneled` must be
-the thread that initialized MPI; Julia threads may run inside rank-local work between communication calls.
+the thread that initialized MPI; Julia threads may run inside rank-local work between communication calls. At thread
+level `serialized` or `multiple`, where contexts can belong to different threads, the application serializes the
+creation and finalization of contexts: a context created while the last one is being finalized can find MPI finalized.
 """
 mutable struct Context
     const parallel::Bool
