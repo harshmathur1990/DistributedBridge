@@ -91,6 +91,11 @@ Frees the context's communicator. MPI is finalized when this is the last open co
 MPI (this one or one finalized earlier); otherwise MPI stays initialized for the contexts still open, or for the
 application that initialized it. Call it on the thread that created the context; safe to call more than once. Free
 every other resource that communicates on the context (plans, workers) first.
+
+MPI may be finalized only on the thread that initialized it. When the last context is closed on another thread (at
+thread level `serialized` or `multiple`, where contexts can belong to any thread), the context is closed and MPI's
+finalization stays pending: [`finalize_mpi!`](@ref) completes it on the initializing thread, and otherwise MPI.jl
+finalizes MPI when the process exits normally.
 """
 function finalize_parallel!(context::Context)
     context.open || return nothing
@@ -103,12 +108,30 @@ function finalize_parallel!(context::Context)
         context.owns_mpi && (_FINALIZE_PENDING[] = true)
         _FINALIZE_PENDING[] && _OPEN_CONTEXTS[] == 0
     end
-    if finalize && MPI.Initialized() && !MPI.Finalized()
-        MPI.Is_thread_main() || throw(ArgumentError("MPI must be finalized on the thread that initialized it"))
-        MPI.Finalize()
-        lock(() -> (_FINALIZE_PENDING[] = false), _STATE_LOCK)
-    end
+    finalize && MPI.Is_thread_main() && _finalize_mpi()     # elsewhere it stays pending for finalize_mpi! or the exit
     return nothing
+end
+
+"""
+    finalize_mpi!() -> Bool
+
+Completes a pending finalization of MPI: when every context is closed, a context initialized MPI, and the last one was
+closed on a thread other than the one that initialized MPI. Call it on that thread. Returns whether MPI was finalized
+by this call; does nothing (and returns false) when no finalization is pending. Throws on any other thread, and then
+the finalization stays pending.
+"""
+function finalize_mpi!()
+    pending = lock(() -> _FINALIZE_PENDING[] && _OPEN_CONTEXTS[] == 0, _STATE_LOCK)
+    pending && MPI.Initialized() && !MPI.Finalized() || return false
+    MPI.Is_thread_main() || throw(ArgumentError("MPI is finalized on the thread that initialized it"))
+    _finalize_mpi()
+    return true
+end
+
+function _finalize_mpi()
+    MPI.Initialized() && !MPI.Finalized() && MPI.Finalize()
+    lock(() -> (_FINALIZE_PENDING[] = false), _STATE_LOCK)
+    return true
 end
 
 """Whether the context runs on several MPI processes (a parallel context of one rank counts as parallel)."""
@@ -164,6 +187,10 @@ otherwise leaves the others waiting in their next collective, and the failing ra
 before its error is printed. Call it in a `catch` before any collective cleanup; in a single-process run it only prints,
 and the caller rethrows.
 
+Below thread level `serialized` MPI may be called only from the thread that initialized it: there, on any other thread,
+this only prints, without calling MPI, and the failure must reach that thread to abort the job (an exception in a task
+reaches it through `fetch` or `wait`; see [`with_rank_failure_abort`](@ref)).
+
 The abort goes through `MPI.COMM_WORLD`, not the context's communicator: MPICH ends a process stalled outside MPI (in
 a sleep, or a long computation) only on an abort of `COMM_WORLD`; an abort on another communicator waits for the other
 ranks to make MPI progress, and so never ends a rank that does not.
@@ -172,17 +199,21 @@ function abort_on_rank_failure(exception, backtrace, context::Context; label::Ab
     message = sprint(showerror, exception, backtrace)
     println(stderr, label, " rank=", context.rank, " of ", context.size, "\n", message)
     flush(stderr)
-    MPI.Initialized() && !MPI.Finalized() && MPI.Comm_size(MPI.COMM_WORLD) > 1 && MPI.Abort(MPI.COMM_WORLD, 1)
+    MPI.Initialized() && !MPI.Finalized() || return nothing
+    MPI.Query_thread() >= MPI.THREAD_SERIALIZED || MPI.Is_thread_main() || return nothing   # MPI not callable here
+    MPI.Comm_size(MPI.COMM_WORLD) > 1 && MPI.Abort(MPI.COMM_WORLD, 1)
     return nothing
 end
 
 """
     with_rank_failure_abort(f, context; label = "RANK_FAILURE")
 
-Runs `f()`; an exception aborts every rank through [`abort_on_rank_failure`](@ref) (on a serial context it is printed
-and rethrown).
+Runs `f()`; an exception aborts every rank through [`abort_on_rank_failure`](@ref) (in a single-process run it is
+printed and rethrown). Call it on the context's thread (it throws elsewhere): work that `f` runs on other threads
+reports its failures here when `f` waits for it (`fetch`, `wait`, `@sync`), and the abort is made from this thread.
 """
 function with_rank_failure_abort(f, context::Context; label::AbstractString = "RANK_FAILURE")
+    assert_mpi_thread(context)
     try
         return f()
     catch exception

@@ -10,8 +10,8 @@ module DistributedBridge
 
 import MPI
 
-export Context, initialize_parallel, serial_context, finalize_parallel!, isparallel, rank, nranks, root, isroot,
-    communicator, assert_mpi_thread, abort_on_rank_failure, with_rank_failure_abort
+export Context, initialize_parallel, serial_context, finalize_parallel!, finalize_mpi!, isparallel, rank, nranks, root,
+    isroot, communicator, assert_mpi_thread, abort_on_rank_failure, with_rank_failure_abort
 export barrier, broadcast_object, broadcast_buffer!, global_sum, global_max, global_min, global_sum!, global_max!,
     global_min!, any_rank, all_ranks, gather_object
 export CartesianLayout, global_size, process_grid, coordinates, rank_at, local_ranges, local_size, owner, global_index,

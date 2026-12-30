@@ -14,8 +14,9 @@ mpiexec = MPI.mpiexec()
 # its collectives and layouts with MPI initialized by the context or by the caller; split, a context on a communicator
 # other than COMM_WORLD; abort, that a failure inside with_rank_failure_abort ends every rank, also ranks stalled
 # outside MPI; split_abort, also when the failing context has one rank of a larger job; lifecycle, that finalizing one
-# of several contexts leaves the others working, in either order; threads, the thread rules. Every worker gets the
-# requested rank count as its first argument and runs with 2 Julia threads.
+# of several contexts leaves the others working, in either order; threads, the thread rules; deferred, the last context
+# closed off the thread that initialized MPI. Every worker gets the requested rank count as its first argument and runs
+# with 2 Julia threads.
 cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
          ("stall.jl", 2, :timeout, "STALL_REACHED", 60, String[], nothing),
          ("failure.jl", 2, :failed, "FAILURE_INJECTED", timeout, String[], nothing),
@@ -29,7 +30,10 @@ cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) 
          ("split_abort.jl", 4, :failed, "BRIDGE_RANK_FAILURE rank=0 of 1", 120, String[], "ABORT_NOT_REACHED"),
          [("lifecycle.jl", r, :ok, "LIFECYCLE_OK ranks=$r order=$o", timeout, [o], nothing)
           for r in (1, 2) for o in ("owner-first", "owner-last")]...,
-         [("threads.jl", r, :ok, "THREADS_OK ranks=$r threads=2", timeout, String[], nothing) for r in (1, 2)]...]
+         [("threads.jl", r, :ok, "THREADS_OK ranks=$r threads=2", timeout, String[], nothing) for r in (1, 2)]...,
+         [("deferred.jl", r, :ok, "DEFERRED_OK ranks=$r mode=$m", timeout, [m], nothing)
+          for r in (1, 2) for m in ("explicit", "exit")]...,
+         ("abort.jl", 3, :failed, "BRIDGE_RANK_FAILURE rank=2 of 3", 120, ["task"], "ABORT_NOT_REACHED")]
 
 failed = 0
 for (worker, ranks, expected, marker, limit, extra, forbidden) in cases

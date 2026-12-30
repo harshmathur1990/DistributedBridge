@@ -10,8 +10,9 @@ and Python packages are released together with the same version number.
   `barrier`, `broadcast_object`, `broadcast_buffer!`, `global_sum/max/min(!)`, `any_rank`, `all_ranks`,
   `gather_object`, and `CartesianLayout` (FFNOML's near-square grid, x slabs or a given grid, uneven splits, owner and
   index maps, neighbours at open and periodic edges). MPI is finalized when the last open context closes, if a context
-  initialized it; a context is created, used and finalized only on its own thread (below thread level serialized, the
-  one that initialized MPI); a rank failure aborts the whole job through `COMM_WORLD`. Tested serially and on 1-4 MPI
+  initialized it (`finalize_mpi!` completes it when the last context closed off the initializing thread); a context is
+  created, used and finalized only on its own thread (below thread level serialized, the one that initialized MPI); a
+  rank failure aborts the whole job through `COMM_WORLD`, from the context's thread. Tested serially and on 1-4 MPI
   ranks: split communicators, failing ranks (also stalled outside MPI, and on a one-rank context of a larger job),
   contexts closed in either order, and calls from the wrong thread.
 - Python: `partition_range` and `partition_sizes`; `distributed_bridge.torch` with `start_process_group`, `scatter_slabs`
