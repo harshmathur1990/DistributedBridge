@@ -128,16 +128,21 @@ end
     abort_on_rank_failure(exception, backtrace, context; label = "RANK_FAILURE")
 
 Prints the failure at once (`label rank=R of N`, then the error and its backtrace) and, on a context of more than one
-rank, aborts every rank. An exception on one rank otherwise leaves the others waiting in their next collective, and the
-failing rank waits too in any collective cleanup before its error is printed. Call it in a `catch` before any
-collective cleanup; on a serial context it only prints, and the caller rethrows.
+rank, aborts the MPI job: every process of `MPI.COMM_WORLD`, also those outside the context. An exception on one rank
+otherwise leaves the others waiting in their next collective, and the failing rank waits too in any collective cleanup
+before its error is printed. Call it in a `catch` before any collective cleanup; on a serial context it only prints,
+and the caller rethrows.
+
+The abort goes through `MPI.COMM_WORLD`, not the context's communicator: MPICH ends a process stalled outside MPI (in
+a sleep, or a long computation) only on an abort of `COMM_WORLD`; an abort on another communicator waits for the other
+ranks to make MPI progress, and so never ends a rank that does not.
 """
 function abort_on_rank_failure(exception, backtrace, context::Context; label::AbstractString = "RANK_FAILURE")
     message = sprint(showerror, exception, backtrace)
     println(stderr, label, " rank=", context.rank, " of ", context.size, "\n", message)
     flush(stderr)
     if context.parallel && context.size > 1 && context.comm !== nothing && MPI.Initialized() && !MPI.Finalized()
-        MPI.Abort(context.comm, 1)
+        MPI.Abort(MPI.COMM_WORLD, 1)
     end
     return nothing
 end

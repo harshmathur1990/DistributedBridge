@@ -12,8 +12,8 @@ mpiexec = MPI.mpiexec()
 # contain): smoke prints the rank count it verified; stall and failure check that a hang and a dead rank are reported,
 # not waited on, and their markers show that the deliberate hang or failure was reached. context checks the context,
 # its collectives and layouts with MPI initialized by the context or by the caller; split, a context on a communicator
-# other than COMM_WORLD; abort, that a failure inside with_rank_failure_abort ends every rank. Every worker gets the
-# requested rank count as its first argument.
+# other than COMM_WORLD; abort, that a failure inside with_rank_failure_abort ends every rank, also ranks stalled
+# outside MPI. Every worker gets the requested rank count as its first argument.
 cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
          ("stall.jl", 2, :timeout, "STALL_REACHED", 60, String[], nothing),
          ("failure.jl", 2, :failed, "FAILURE_INJECTED", timeout, String[], nothing),
@@ -21,7 +21,9 @@ cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) 
          [("context.jl", r, :ok, "CONTEXT_OK ranks=$r owner=caller", timeout, ["caller"], nothing) for r in (1, 3)]...,
          ("split.jl", 4, :ok, "SPLIT_OK ranks=4 groups=2", timeout, String[], nothing),
          [("abort.jl", r, :failed, "BRIDGE_RANK_FAILURE rank=$(r - 1) of $r", timeout, String[], "ABORT_NOT_REACHED")
-          for r in (2, 3)]...]
+          for r in (2, 3)]...,
+         [("abort.jl", r, :failed, "BRIDGE_RANK_FAILURE rank=$(r - 1) of $r", 120, ["outside"], "ABORT_NOT_REACHED")
+          for r in (2, 4)]...]
 
 failed = 0
 for (worker, ranks, expected, marker, limit, extra, forbidden) in cases
