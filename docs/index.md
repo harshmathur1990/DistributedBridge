@@ -7,7 +7,8 @@ redistribution.
 
 !!! warning "Status"
     No release yet. The library is being extracted from FFNOML, where these operations run in production. The
-    communication operations are added one at a time, each with its tests and documentation. Available now: the Python
+    communication operations are added one at a time, each with its tests and documentation. Available now: the Julia
+    [context, collectives and Cartesian layouts](julia-context.md) and the Python
     [slab scatter and gather](python-slabs.md). Everything else in the design documents is planned, not available.
 
 ## Why a separate library

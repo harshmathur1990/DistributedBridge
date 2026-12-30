@@ -29,6 +29,8 @@ theme:
 nav:
   - Introduction: index.md
   - Installation: installation.md
+  - Julia:
+      - Context, collectives and layouts: julia-context.md
   - Python:
       - Slab scatter and gather: python-slabs.md
   - Testing and validation: testing.md

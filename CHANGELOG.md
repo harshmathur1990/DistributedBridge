@@ -5,6 +5,12 @@ and Python packages are released together with the same version number.
 
 ## Unreleased
 
+- Julia: `Context` (`initialize_parallel` on `COMM_WORLD` or a given communicator, which it duplicates and frees; MPI
+  finalized only by the context that initialized it; `serial_context`; `with_rank_failure_abort`), the collectives
+  `barrier`, `broadcast_object`, `broadcast_buffer!`, `global_sum/max/min(!)`, `any_rank`, `all_ranks`,
+  `gather_object`, and `CartesianLayout` (FFNOML's near-square grid, x slabs or a given grid, uneven splits, owner and
+  index maps, neighbours at open and periodic edges). Tested serially and on 1-4 MPI ranks, on a split communicator,
+  and with a failing rank.
 - Python: `partition_range` and `partition_sizes`; `distributed_bridge.torch` with `start_process_group`, `scatter_slabs`
   and `gather_slabs` (moved from FFNOML's FFNO service, with its all-peer point-to-point schedule), tested on 1-4 gloo
   ranks and 1-3 NCCL ranks (with empty slabs), with the schedule recorded from the real calls. Rank 0's slab is a copy,

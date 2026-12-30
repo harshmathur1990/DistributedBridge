@@ -8,21 +8,30 @@ timeout = isempty(ARGS) ? 300 : parse(Float64, ARGS[1])
 workers = joinpath(@__DIR__, "workers")
 mpiexec = MPI.mpiexec()
 
-# (worker, ranks, expected status, marker the output must contain, timeout): smoke prints the rank count it verified;
-# stall and failure check that a hang and a dead rank are reported, not waited on, and their markers show that the
-# deliberate hang or failure was reached. Every worker gets the requested rank count as its first argument.
-cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout) for r in 1:4]...,
-         ("stall.jl", 2, :timeout, "STALL_REACHED", 60),
-         ("failure.jl", 2, :failed, "FAILURE_INJECTED", timeout)]
+# (worker, ranks, expected status, marker the output must contain, timeout, extra arguments, marker it must not
+# contain): smoke prints the rank count it verified; stall and failure check that a hang and a dead rank are reported,
+# not waited on, and their markers show that the deliberate hang or failure was reached. context checks the context,
+# its collectives and layouts with MPI initialized by the context or by the caller; split, a context on a communicator
+# other than COMM_WORLD; abort, that a failure inside with_rank_failure_abort ends every rank. Every worker gets the
+# requested rank count as its first argument.
+cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
+         ("stall.jl", 2, :timeout, "STALL_REACHED", 60, String[], nothing),
+         ("failure.jl", 2, :failed, "FAILURE_INJECTED", timeout, String[], nothing),
+         [("context.jl", r, :ok, "CONTEXT_OK ranks=$r owner=context", timeout, String[], nothing) for r in 1:4]...,
+         [("context.jl", r, :ok, "CONTEXT_OK ranks=$r owner=caller", timeout, ["caller"], nothing) for r in (1, 3)]...,
+         ("split.jl", 4, :ok, "SPLIT_OK ranks=4 groups=2", timeout, String[], nothing),
+         [("abort.jl", r, :failed, "BRIDGE_RANK_FAILURE rank=$(r - 1) of $r", timeout, String[], "ABORT_NOT_REACHED")
+          for r in (2, 3)]...]
 
 failed = 0
-for (worker, ranks, expected, marker, limit) in cases
+for (worker, ranks, expected, marker, limit, extra, forbidden) in cases
     started = time()
-    status, output = run_ranks(mpiexec, joinpath(workers, worker), ranks; timeout = limit, args = [string(ranks)])
-    ok = status === expected && occursin(marker, output)
+    status, output = run_ranks(mpiexec, joinpath(workers, worker), ranks; timeout = limit, args = [string(ranks); extra])
+    clean = forbidden === nothing || !occursin(forbidden, output)
+    ok = status === expected && occursin(marker, output) && clean
     global failed += !ok
-    println(rpad(worker, 14), " ranks=", ranks, "  ", rpad(status, 8), " expected ", rpad(expected, 8),
-            " marker ", occursin(marker, output) ? "seen" : "MISSING",
+    println(rpad(worker, 14), " ranks=", ranks, " ", rpad(join(extra, " "), 7), rpad(status, 8), " expected ",
+            rpad(expected, 8), " marker ", occursin(marker, output) ? "seen" : "MISSING", clean ? "" : " FORBIDDEN SEEN",
             ok ? " PASS" : " FAIL", "  ", round(time() - started; digits = 1), " s")
     ok || println(output)
 end
