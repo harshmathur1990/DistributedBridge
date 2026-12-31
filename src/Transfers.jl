@@ -22,11 +22,12 @@ block contiguous in the order of its local array. `schedule`:
 may share (each execution finishes before it returns); `nothing`: the plan allocates its own on the root. The plan
 keeps the `Vector` itself, not its memory: the owner may grow it with `resize!` for another plan. Every execution checks
 that it is still long enough; if it has shrunk, the root aborts the job (the other ranks are already waiting for it). The other
-ranks need none. `threads = true` packs and unpacks on the root with Julia threads, each task copying at least 2²⁰
-values (at most one task per thread and per contiguous run): smaller copies, and single runs, stay on the calling task
-and allocate nothing; larger ones allocate their tasks
-(a few hundred bytes each). A batched execution copies all the blocks in one split loop, so its tasks do not grow with
-the number of ranks.
+ranks need none. `threads = true` packs and unpacks on the root with Julia threads: one task per 2²⁰ values copied,
+rounded down, at most one per thread and per contiguous run. Tasks take whole runs, so 2²⁰ values per task holds on
+average, not for every task (three runs of 750 000 values on two tasks give one 1 500 000 and the other 750 000).
+Copies of fewer than 2·2²⁰ values, and single runs, stay on the calling task and allocate nothing; larger ones allocate
+their tasks (a few hundred bytes each). A batched execution copies all the blocks in one split loop, so its tasks do not
+grow with the number of ranks.
 
 Creating a plan is collective: every rank of the context creates the same plans, with the same arguments, in the same
 order (each reserves its own MPI tag). The ranks compare a digest of each plan (element type, `dims`, `axes`, the
@@ -301,10 +302,11 @@ end
     throw(failure)
 end
 
-# Packing with Julia threads (`threads = true`) gives each task at least `_VALUES_PER_TASK` values, at most one task per
-# thread and per contiguous run: a copy of fewer values, or of a single run, stays on the calling task and allocates
-# nothing; a larger one allocates its tasks (a few hundred bytes each), as many for a batched execution on any number of
-# ranks, since all the blocks are copied in one split loop.
+# Packing with Julia threads (`threads = true`): one task per `_VALUES_PER_TASK` values copied (rounded down), at most one
+# per thread and per contiguous run. The tasks split the runs, not the values, so `_VALUES_PER_TASK` per task holds on
+# average only. A copy below twice that, or of a single run, stays on the calling task and allocates nothing; a larger one
+# allocates its tasks (a few hundred bytes each), as many for a batched execution on any number of ranks, since all the
+# blocks are copied in one split loop.
 const _VALUES_PER_TASK = 1 << 20
 
 _tasks(plan::TransferPlan, values::Int, runs::Int) =
