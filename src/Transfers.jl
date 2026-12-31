@@ -22,8 +22,12 @@ block contiguous in the order of its local array. `schedule`:
 may share (each execution finishes before it returns); `nothing`: the plan allocates its own on the root. The plan
 keeps the `Vector` itself, not its memory: the owner may grow it with `resize!` for another plan. Every execution checks
 that it is still long enough; if it has shrunk, the root aborts the job (the other ranks are already waiting for it). The other
-ranks need none. `threads = true` packs and unpacks on the root with Julia threads (faster for large arrays; each
-execution then allocates its tasks).
+ranks need none. `threads = true` packs and unpacks on the root with Julia threads: one task per 2²⁰ values copied,
+rounded down, at most one per thread and per contiguous run. Tasks take whole runs, so 2²⁰ values per task holds on
+average, not for every task (three runs of 750 000 values on two tasks give one 1 500 000 and the other 750 000).
+Copies of fewer than 2·2²⁰ values, and single runs, stay on the calling task and allocate nothing; larger ones allocate
+their tasks (a few hundred bytes each). A batched execution copies all the blocks in one split loop, so its tasks do not
+grow with the number of ranks.
 
 Creating a plan is collective: every rank of the context creates the same plans, with the same arguments, in the same
 order (each reserves its own MPI tag). The ranks compare a digest of each plan (element type, `dims`, `axes`, the
@@ -46,6 +50,7 @@ struct TransferPlan{T,N}
     outer::NTuple{3,Int}            # (A, B, C): the products of the dimensions before ax, between ax and ay, after ay
     counts::Vector{Int}             # elements of each rank's block
     offsets::Vector{Int}            # where each rank's block starts in the packed buffer (batched)
+    run_starts::Vector{Int}         # the first run of each rank's block among all blocks' runs, and the total (n + 1)
     schedule::Symbol
     buffer::Vector{T}               # the root's packing buffer; empty elsewhere
     requests::Vector{MPI.Request}   # one per rank, reused by every batched execution
@@ -94,6 +99,7 @@ function _transfer_plan(context::Context, layout::CartesianLayout, ::Type{T}, di
     _agree_or_throw(problem, context)
     outer = (prod(dims[1:ax-1]; init = 1), prod(dims[ax+1:ay-1]; init = 1), prod(dims[ay+1:end]; init = 1))
     offsets = cumsum([0; counts[1:end-1]])
+    run_starts = cumsum([0; [outer[2] * local_size(layout, r)[2] * outer[3] for r in 0:nranks(layout)-1]])
     grid, periodic = process_grid(layout), layout.periodic
     descriptor = _digest(string(T), sizeof(T), N, dims..., ax, ay, global_size(layout)..., grid..., periodic...,
                          root(context), String(schedule))
@@ -101,7 +107,7 @@ function _transfer_plan(context::Context, layout::CartesianLayout, ::Type{T}, di
     packing = !uses_buffer ? T[] : buffer === nothing ? Vector{T}(undef, needed) : buffer
     lx, ly = local_size(layout, rank(context))
     mine = ntuple(d -> d == ax ? lx : d == ay ? ly : dims[d], N)
-    return TransferPlan{T,N}(context, layout, dims, mine, (ax, ay), outer, counts, offsets, schedule, packing,
+    return TransferPlan{T,N}(context, layout, dims, mine, (ax, ay), outer, counts, offsets, run_starts, schedule, packing,
                              [MPI.Request() for _ in 1:nranks(context)], MPI.Datatype(T), tag, threads)
 end
 
@@ -185,9 +191,7 @@ function scatter!(local_array, global_array, plan::TransferPlan)
     _check_buffer(plan)
     me = rank(context)
     if plan.schedule === :batched
-        for r in 0:nranks(context)-1
-            _pack!(plan.buffer, plan.offsets[r+1], global_array, plan, r, true)
-        end
+        _pack_all!(plan.buffer, global_array, plan, true)
         for r in 0:nranks(context)-1
             r == me || _post!(plan, comm, r, true)
         end
@@ -233,9 +237,7 @@ function gather!(global_array, local_array, plan::TransferPlan)
         end
         copyto!(plan.buffer, plan.offsets[me+1] + 1, local_array, 1, plan.counts[me+1])
         _wait_all(plan)
-        for r in 0:nranks(context)-1
-            _pack!(plan.buffer, plan.offsets[r+1], global_array, plan, r, false)
-        end
+        _pack_all!(plan.buffer, global_array, plan, false)
     else
         for r in 0:nranks(context)-1
             if r == me
@@ -300,22 +302,73 @@ end
     throw(failure)
 end
 
+# Packing with Julia threads (`threads = true`): one task per `_VALUES_PER_TASK` values copied (rounded down), at most one
+# per thread and per contiguous run. The tasks split the runs, not the values, so `_VALUES_PER_TASK` per task holds on
+# average only. A copy below twice that, or of a single run, stays on the calling task and allocates nothing; a larger one
+# allocates its tasks (a few hundred bytes each), as many for a batched execution on any number of ranks, since all the
+# blocks are copied in one split loop.
+const _VALUES_PER_TASK = 1 << 20
+
+_tasks(plan::TransferPlan, values::Int, runs::Int) =
+    plan.threads ? clamp(min(fld(values, _VALUES_PER_TASK), runs), 1, Threads.nthreads()) : 1
+
+# rank r's block: (A, B, nx, ny, x0, y0, lx, ly) for _copy_run!
+function _block_shape(plan::TransferPlan, r::Int)
+    A, B, _ = plan.outer
+    nx, ny = global_size(plan.layout)
+    xs, ys = local_ranges(plan.layout, r)
+    return (A, B, nx, ny, first(xs) - 1, first(ys) - 1, length(xs), length(ys))
+end
+
 # Copies rank r's block between the global array and `packed` from offset `offset` (its local array's order):
 # pack = true global -> packed, false packed -> global. Runs of A·lx elements are contiguous in both.
 function _pack!(packed::DenseArray, offset::Int, global_array::DenseArray, plan::TransferPlan, r::Int, pack::Bool)
-    A, B, C = plan.outer
-    nx, ny = global_size(plan.layout)
-    xs, ys = local_ranges(plan.layout, r)
-    shape = (A, B, nx, ny, first(xs) - 1, first(ys) - 1, length(xs), length(ys))
-    runs = B * length(ys) * C
-    if plan.threads && runs > 1
-        Threads.@threads for k in 0:runs-1
-            _copy_run!(packed, offset, global_array, shape, k, pack)
-        end
-    else
+    shape = _block_shape(plan, r)
+    runs = plan.run_starts[r+2] - plan.run_starts[r+1]
+    tasks = _tasks(plan, plan.counts[r+1], runs)
+    if tasks == 1
         for k in 0:runs-1
             _copy_run!(packed, offset, global_array, shape, k, pack)
         end
+    else
+        chunk = cld(runs, tasks)
+        @sync for t in 0:tasks-1
+            lo, hi = t * chunk, min(runs, (t + 1) * chunk) - 1
+            lo <= hi && Threads.@spawn for k in lo:hi
+                _copy_run!(packed, offset, global_array, shape, k, pack)
+            end
+        end
+    end
+    return nothing
+end
+
+# Every rank's block between the global array and the packed buffer (batched, each block at its offset): one loop over
+# the runs of all the blocks, split over the tasks once.
+function _pack_all!(packed::DenseArray, global_array::DenseArray, plan::TransferPlan, pack::Bool)
+    total = plan.run_starts[end]
+    tasks = _tasks(plan, plan.offsets[end] + plan.counts[end], total)
+    if tasks == 1
+        _copy_runs!(packed, global_array, plan, 0, total - 1, pack)
+    else
+        chunk = cld(total, tasks)
+        @sync for t in 0:tasks-1
+            lo, hi = t * chunk, min(total, (t + 1) * chunk) - 1
+            lo <= hi && Threads.@spawn _copy_runs!(packed, global_array, plan, lo, hi, pack)
+        end
+    end
+    return nothing
+end
+
+# runs lo..hi (0-based) among all the blocks' runs, in rank order
+function _copy_runs!(packed, global_array, plan::TransferPlan, lo::Int, hi::Int, pack::Bool)
+    lo > hi && return nothing
+    r = searchsortedlast(plan.run_starts, lo) - 1
+    shape = _block_shape(plan, r)
+    for k in lo:hi
+        while k >= plan.run_starts[r+2]
+            r += 1; shape = _block_shape(plan, r)
+        end
+        _copy_run!(packed, plan.offsets[r+1], global_array, shape, k - plan.run_starts[r+1], pack)
     end
     return nothing
 end
