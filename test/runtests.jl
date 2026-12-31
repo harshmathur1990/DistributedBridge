@@ -14,6 +14,94 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         @test !haskey(project, "sources")                       # nothing pinned to a developer's checkout
     end
 
+    @testset "serial context" begin
+        context = serial_context()
+        @test !isparallel(context) && rank(context) == 0 && nranks(context) == 1 && root(context) == 0 && isroot(context)
+        @test_throws ArgumentError communicator(context)
+        assert_mpi_thread(context)
+        # every collective returns its input, as on one rank; arrays are not aliased by the returning reductions
+        @test barrier(context) === nothing
+        @test broadcast_object((a = 1, b = "x"), context) == (a = 1, b = "x")
+        buffer = [1.0, 2.0]; @test broadcast_buffer!(buffer, context) === buffer && buffer == [1.0, 2.0]
+        @test global_sum(3, context) == 3 && global_max(-2.5, context) == -2.5 && global_min(7, context) == 7
+        values = [1, 2, 3]; summed = global_sum(values, context)
+        @test summed == values && summed !== values
+        @test global_sum!(values, context) === values && global_max!(values, context) == [1, 2, 3]
+        @test any_rank(true, context) && !any_rank(false, context) && all_ranks(true, context) && !all_ranks(false, context)
+        @test gather_object(:me, context) == [:me]
+        # a failure on a serial context is printed with its label and left to the caller
+        @test_throws ErrorException with_rank_failure_abort(() -> error("injected"), context; label = "TEST_FAILURE")
+        @test with_rank_failure_abort(() -> 42, context) == 42
+        finalize_parallel!(context); finalize_parallel!(context)    # nothing to free; safe twice
+    end
+
+    @testset "CartesianLayout" begin
+        # the near-square grid: blocks closest to square, the smaller px on a tie
+        @test process_grid(CartesianLayout(4, (252, 252))) == (2, 2)
+        @test process_grid(CartesianLayout(8, (252, 252))) == (2, 4)          # (2, 4) and (4, 2) tie
+        @test process_grid(CartesianLayout(6, (100, 50))) == (3, 2)
+        @test process_grid(CartesianLayout(3, (5, 7))) == (1, 3)
+        @test process_grid(CartesianLayout(5, (2, 9))) == (1, 5)              # px = 5 > nx is excluded
+        @test process_grid(CartesianLayout(1, (1, 1))) == (1, 1)
+        @test_throws ArgumentError CartesianLayout(7, (2, 3))                  # more ranks than indices
+        @test_throws ArgumentError CartesianLayout(7, (3, 3))                  # 7 = 1 x 7 or 7 x 1, neither fits
+        @test_throws ArgumentError CartesianLayout(0, (4, 4))
+        @test_throws ArgumentError CartesianLayout(2, (0, 4))
+        # x slabs: whole y rows, at least min_columns x indices each
+        @test process_grid(CartesianLayout(4, (10, 3); grid = :x_slabs)) == (4, 1)
+        @test process_grid(CartesianLayout(4, (8, 3); grid = :x_slabs, min_columns = 2)) == (4, 1)
+        @test_throws ArgumentError CartesianLayout(4, (7, 3); grid = :x_slabs, min_columns = 2)
+        @test_throws ArgumentError CartesianLayout(4, (10, 3); grid = :x_slabs, min_columns = 0)
+        # an explicit grid
+        @test process_grid(CartesianLayout(6, (9, 4); grid = (3, 2))) == (3, 2)
+        @test_throws ArgumentError CartesianLayout(6, (9, 4); grid = (2, 2))
+        @test_throws ArgumentError CartesianLayout(6, (2, 9); grid = (3, 2))
+        @test_throws ArgumentError CartesianLayout(6, (9, 4); grid = :rows)
+        # uneven splits: the first n % p blocks are one longer; ranks in x-fastest order
+        layout = CartesianLayout(6, (11, 5); grid = (3, 2))
+        @test [local_ranges(layout, r) for r in 0:5] ==
+              [(1:4, 1:3), (5:8, 1:3), (9:11, 1:3), (1:4, 4:5), (5:8, 4:5), (9:11, 4:5)]
+        @test coordinates(layout, 4) == (1, 1) && rank_at(layout, (2, 0)) == 2 && local_size(layout, 5) == (3, 2)
+        @test_throws ArgumentError coordinates(layout, 6)
+        @test_throws ArgumentError rank_at(layout, (3, 0))
+        # every index has exactly one owner, and the index maps agree with each other, on many shapes and grids
+        for (ranks, shape, grid) in ((1, (3, 4), :auto), (2, (5, 5), :auto), (3, (7, 2), :auto), (4, (9, 6), :auto),
+                                     (6, (13, 7), :auto), (12, (20, 9), :auto), (4, (9, 6), :x_slabs), (6, (13, 7), (2, 3)),
+                                     (5, (5, 5), (5, 1)), (5, (5, 5), (1, 5)))
+            l = CartesianLayout(ranks, shape; grid = grid)
+            count = zeros(Int, shape)
+            for r in 0:ranks-1
+                xs, ys = local_ranges(l, r)
+                @test !isempty(xs) && !isempty(ys)
+                count[xs, ys] .+= 1
+                for lj in eachindex(ys), li in eachindex(xs)
+                    g = global_index(l, r, (li, lj))
+                    @test owner(l, g) == r && local_index(l, g) == (r, (li, lj))
+                end
+            end
+            @test all(==(1), count)
+            # along each axis the blocks differ by at most one index, longer first
+            px, py = process_grid(l)
+            for (axis, p) in ((1, px), (2, py))
+                lengths = [local_size(l, rank_at(l, axis == 1 ? (c, 0) : (0, c)))[axis] for c in 0:p-1]
+                @test issorted(lengths; rev = true) && maximum(lengths) - minimum(lengths) <= 1
+            end
+        end
+        @test_throws BoundsError owner(layout, (12, 1))
+        @test_throws BoundsError global_index(layout, 2, (4, 1))
+        # neighbours: nothing past an open edge, the far side across a periodic one
+        open_ = CartesianLayout(6, (9, 4); grid = (3, 2))
+        @test neighbour(open_, 0, 1, -1) === nothing && neighbour(open_, 0, 1, 1) == 1 && neighbour(open_, 2, 1, 1) === nothing
+        @test neighbour(open_, 1, 2, 1) == 4 && neighbour(open_, 4, 2, 1) === nothing && neighbour(open_, 4, 2, -1) == 1
+        ring = CartesianLayout(6, (9, 4); grid = (3, 2), periodic = (true, true))
+        @test neighbour(ring, 0, 1, -1) == 2 && neighbour(ring, 2, 1, 1) == 0 && neighbour(ring, 4, 2, 1) == 1
+        @test neighbour(CartesianLayout(3, (6, 1); grid = (3, 1), periodic = (false, true)), 1, 2, 1) == 1
+        @test_throws ArgumentError neighbour(open_, 0, 3, 1)
+        @test_throws ArgumentError neighbour(open_, 0, 1, 2)
+        # a layout from a context has the context's rank count
+        @test process_grid(CartesianLayout(serial_context(), (4, 4))) == (1, 1)
+    end
+
     @testset "MPI test harness" begin
         include("mpi/harness.jl")
         # a command that ends, one that fails and one that never ends; the last must be killed and reported
