@@ -22,8 +22,9 @@ block contiguous in the order of its local array. `schedule`:
 may share (each execution finishes before it returns); `nothing`: the plan allocates its own on the root. The plan
 keeps the `Vector` itself, not its memory: the owner may grow it with `resize!` for another plan. Every execution checks
 that it is still long enough; if it has shrunk, the root aborts the job (the other ranks are already waiting for it). The other
-ranks need none. `threads = true` packs and unpacks on the root with Julia threads, one task per 2²⁰ values copied
-(at most one per thread): smaller copies run on the calling task and allocate nothing; larger ones allocate their tasks
+ranks need none. `threads = true` packs and unpacks on the root with Julia threads, each task copying at least 2²⁰
+values (at most one task per thread and per contiguous run): smaller copies, and single runs, stay on the calling task
+and allocate nothing; larger ones allocate their tasks
 (a few hundred bytes each). A batched execution copies all the blocks in one split loop, so its tasks do not grow with
 the number of ranks.
 
@@ -300,13 +301,14 @@ end
     throw(failure)
 end
 
-# Packing with Julia threads (`threads = true`) uses one task per `_VALUES_PER_TASK` values copied, at most one per
-# thread: a copy of fewer values runs on the calling task and allocates nothing; a larger one allocates its tasks (a few
-# hundred bytes each), as many for a batched execution on any number of ranks, since all the blocks are copied in one
-# split loop.
+# Packing with Julia threads (`threads = true`) gives each task at least `_VALUES_PER_TASK` values, at most one task per
+# thread and per contiguous run: a copy of fewer values, or of a single run, stays on the calling task and allocates
+# nothing; a larger one allocates its tasks (a few hundred bytes each), as many for a batched execution on any number of
+# ranks, since all the blocks are copied in one split loop.
 const _VALUES_PER_TASK = 1 << 20
 
-_tasks(plan::TransferPlan, values::Int) = plan.threads ? clamp(cld(values, _VALUES_PER_TASK), 1, Threads.nthreads()) : 1
+_tasks(plan::TransferPlan, values::Int, runs::Int) =
+    plan.threads ? clamp(min(fld(values, _VALUES_PER_TASK), runs), 1, Threads.nthreads()) : 1
 
 # rank r's block: (A, B, nx, ny, x0, y0, lx, ly) for _copy_run!
 function _block_shape(plan::TransferPlan, r::Int)
@@ -321,7 +323,7 @@ end
 function _pack!(packed::DenseArray, offset::Int, global_array::DenseArray, plan::TransferPlan, r::Int, pack::Bool)
     shape = _block_shape(plan, r)
     runs = plan.run_starts[r+2] - plan.run_starts[r+1]
-    tasks = _tasks(plan, plan.counts[r+1])
+    tasks = _tasks(plan, plan.counts[r+1], runs)
     if tasks == 1
         for k in 0:runs-1
             _copy_run!(packed, offset, global_array, shape, k, pack)
@@ -342,7 +344,7 @@ end
 # the runs of all the blocks, split over the tasks once.
 function _pack_all!(packed::DenseArray, global_array::DenseArray, plan::TransferPlan, pack::Bool)
     total = plan.run_starts[end]
-    tasks = _tasks(plan, plan.offsets[end] + plan.counts[end])
+    tasks = _tasks(plan, plan.offsets[end] + plan.counts[end], total)
     if tasks == 1
         _copy_runs!(packed, global_array, plan, 0, total - 1, pack)
     else

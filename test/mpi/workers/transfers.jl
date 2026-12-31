@@ -70,6 +70,25 @@ let dims = (3, 1024, 1024), layout = CartesianLayout(context, (1024, 1024))
     end
 end
 
+# Blocks of one contiguous run each (every rank owns one y row of a (1, n) grid), 2^21 values per block, threads on: a
+# sequential execution copies each block on the calling task, with no allocation on any number of ranks; a batched one
+# splits at most one task per block. Just above 2^20 values a copy still runs on one task.
+let dims = (1024, 2048, n), layout = CartesianLayout(context, (2048, n); grid = (1, n))
+    plan = TransferPlan(context, layout, Float64, dims; schedule = :sequential, threads = true)
+    check(plan.run_starts[2] - plan.run_starts[1] == 1, "the blocks are single runs")
+    g = isroot(context) ? reshape(collect(1.0:prod(dims)), dims) : nothing
+    x = zeros(local_dims(plan)); h = isroot(context) ? zeros(dims) : nothing
+    scatter!(x, g, plan); gather!(h, x, plan)
+    check(x == reshape(collect(1.0:prod(dims)), dims)[:, :, r+1:r+1], "single-run threaded scatter")
+    check(!isroot(context) || h == g, "single-run threaded gather")
+    a = scatter_allocations(x, g, plan); b = gather_allocations(h, x, plan)
+    check(a == 0 && b == 0, "single-run sequential execution allocated $a and $b bytes on $n ranks")
+end
+let probe = TransferPlan(serial_context(), CartesianLayout(1, (1, 1)), Float64, (2^20 + 1, 1, 1); threads = true)
+    check(DistributedBridge._tasks(probe, 2^20 + 1, 10^6) == 1, "a copy just above 2^20 values uses one task")
+    check(DistributedBridge._tasks(probe, 2^22, 1) == 1, "a single run uses one task")
+end
+
 # one Vector lent to two plans: p2 is built with it, then it is grown with resize! and p3, which needs more, is built
 # with the same Vector; scatters and gathers of the two alternate, each checked against the serial reference
 layout = CartesianLayout(context, (8, 6))

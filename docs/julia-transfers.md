@@ -31,8 +31,8 @@ the rank's block in the order of its local array, so a non-root rank sends or re
 
 The other ranks need no buffer. `buffer = v` lends the root a `Vector` of at least `buffer_length(plan)` elements for
 packing, which several plans may share: an execution finishes before it returns. `threads = true` packs and unpacks on
-the root with Julia threads, one task per 2²⁰ values copied and at most one per thread: a smaller copy runs on the calling
-task without allocating, a larger one allocates its tasks (a few hundred bytes each). A batched execution copies every
+the root with Julia threads, each task copying at least 2²⁰ values, at most one task per thread and per contiguous run of
+the copy: a smaller copy, or a single run, stays on the calling task without allocating, a larger one allocates its tasks (a few hundred bytes each). A batched execution copies every
 rank's block in one loop split over the tasks, so the tasks, and what they allocate, do not grow with the number of
 ranks; a sequential one splits each block's copy. The plan keeps
 the lent `Vector`, not its memory, so its owner may grow it with `resize!` for another plan; if it has shrunk below the
