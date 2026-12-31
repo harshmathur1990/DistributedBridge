@@ -40,8 +40,12 @@ creates the same plans, with the same arguments, in the same order. The ranks co
 tag and a digest of the plan (element type, `dims`, `axes`, the layout's size, grid and periodicity, the root and the
 schedule), so plans created in another order, or with other arguments, on some rank fail on every rank; the tag is
 taken only when they agree, so a refused creation leaves the context usable. Every argument check runs before any rank
-throws: an argument refused on one rank (a buffer too short on the root, axes that do not fit) fails the creation on
-every rank, with the same kind of exception, never leaving the others in a later collective.
+throws: an argument refused on one rank (a buffer too short on the root, axes that do not fit, or an argument of the
+wrong type, such as a `Vector{Float32}` buffer for a `Float64` plan: the constructor types only the context and checks
+the rest itself, so no `TypeError` or `MethodError` can stop one rank before the reduction) fails the creation on every
+rank, never leaving the others in a later collective. Every rank throws the same kind of exception: `DimensionMismatch`
+if some rank's problem is one, else `ArgumentError`; a rank whose own problem is of that kind throws it, the others name
+the refusing rank.
 
 Each rank's block travels as one MPI message, whose count MPI takes as a `Cint`: a block of more than
 `typemax(Cint)` elements (2³¹ − 1) is refused at creation (decompose over more ranks, or split the array). The sizes
@@ -64,7 +68,9 @@ the argument errors and the tag reservation. `test/mpi/workers/transfers.jl` run
 against each rank's block of the global array, for both schedules, Float64 and Int32, threaded and not, the decomposed
 axes at the end and inside, uneven blocks; the dot-product identity; no allocation in an execution after a warm-up;
 one `Vector` lent to two plans, grown between their creations, with their scatters and gathers alternating; and
-creations refused on every rank together (a short root buffer, an argument refused on one rank only, plans created in
+creations refused on every rank together (a short root buffer, an argument refused on one rank only, arguments of the
+wrong type on one rank (a Float32 buffer on the root, dims, axes, schedule, threads), two ranks refusing for different
+reasons (every rank throws the same kind), plans created in
 another order or with another schedule or element type on one rank, a block beyond a `Cint`, an array beyond an `Int`),
 after which the context still creates working plans. `transfers_shrunk.jl` shrinks a shared buffer after its plan was
 created, and `transfers_invalid.jl` passes a wrong-sized global array on the root, or local array on the last rank, to a

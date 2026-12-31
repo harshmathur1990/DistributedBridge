@@ -27,8 +27,10 @@ execution then allocates its tasks).
 
 Creating a plan is collective: every rank of the context creates the same plans, with the same arguments, in the same
 order (each reserves its own MPI tag). The ranks compare a digest of each plan (element type, `dims`, `axes`, the
-layout's size, grid and periodicity, the root, the schedule and the tag); an argument refused on one rank, or a plan
-that differs between ranks, fails the creation on every rank. Each rank's block is one MPI message, so it may hold at most
+layout's size, grid and periodicity, the root, the schedule and the tag); an argument refused on one rank (also one of
+the wrong type: the constructor checks the types itself), or a plan that differs between ranks, fails the creation on
+every rank, with the same kind of exception everywhere (`DimensionMismatch` if some rank's problem is one, else
+`ArgumentError`). Each rank's block is one MPI message, so it may hold at most
 `typemax(Cint)` elements; a larger block is refused (decompose over more ranks, or split the array). Executions are
 collective too: an array of the wrong size or element type, found once the other ranks may be waiting in the execution,
 aborts the job (on more than one rank), as a shrunk buffer does.
@@ -52,10 +54,35 @@ struct TransferPlan{T,N}
     threads::Bool
 end
 
-function TransferPlan(context::Context, layout::CartesianLayout, ::Type{T}, dims::Dims{N};
-                      axes::NTuple{2,Integer} = (length(dims) - 1, length(dims)), schedule::Symbol = :batched,
-                      buffer::Union{Nothing,Vector{T}} = nothing, threads::Bool = false) where {T,N}
-    ax, ay = Int.(axes)
+# Only the context is typed: an argument of the wrong type on one rank must reach the collective refusal, not throw a
+# MethodError or TypeError on that rank alone before it (the other ranks would wait for it in the constructor's
+# reduction). `axes = nothing` is the default, the last two dimensions.
+function TransferPlan(context::Context, layout, T, dims; axes = nothing, schedule = :batched, buffer = nothing,
+                      threads = false)
+    problem = _argument_problem(layout, T, dims, axes, schedule, buffer, threads)
+    problem === nothing || _agree_or_throw(problem, context)          # throws, on every rank
+    d = Tuple(Int(x) for x in dims)
+    a = axes === nothing ? (length(d) - 1, length(d)) : (Int(axes[1]), Int(axes[2]))
+    return _transfer_plan(context, layout, T, d, a, schedule, buffer, threads)
+end
+
+# The first argument of the wrong type, or nothing
+function _argument_problem(layout, T, dims, axes, schedule, buffer, threads)
+    layout isa CartesianLayout || return ArgumentError("the layout must be a CartesianLayout, not $(typeof(layout))")
+    T isa Type || return ArgumentError("the element type must be a type, not $(repr(T))")
+    dims isa Tuple && !isempty(dims) && all(x -> x isa Integer && typemin(Int) <= x <= typemax(Int), dims) ||
+        return ArgumentError("dims must be a tuple of integers, not $(repr(dims))")
+    axes === nothing || axes isa Tuple{Integer,Integer} && all(x -> typemin(Int) <= x <= typemax(Int), axes) ||
+        return ArgumentError("axes must be a tuple of two integers, not $(repr(axes))")
+    schedule isa Symbol || return ArgumentError("schedule must be a Symbol (:batched or :sequential), not $(repr(schedule))")
+    buffer === nothing || buffer isa Vector{T} ||
+        return ArgumentError("the buffer must be nothing or a Vector{$T}, not a $(typeof(buffer))")
+    threads isa Bool || return ArgumentError("threads must be a Bool, not $(repr(threads))")
+    return nothing
+end
+
+function _transfer_plan(context::Context, layout::CartesianLayout, ::Type{T}, dims::Dims{N}, (ax, ay)::NTuple{2,Int},
+                        schedule::Symbol, buffer::Union{Nothing,Vector{T}}, threads::Bool) where {T,N}
     # every check is made before any rank throws: one reduction tells each rank whether some rank refused, and which
     # kind of error to throw, so none is left waiting in a later collective of the constructor
     problem, counts = _plan_problem(context, layout, T, dims, ax, ay, schedule)
@@ -109,17 +136,19 @@ function _plan_problem(context::Context, layout::CartesianLayout, ::Type{T}, dim
     return nothing, counts
 end
 
-# Throws on every rank when some rank has a problem: the rank's own exception there, and the same kind of exception,
-# naming the rank that refused, on the others (one reduction; none on a serial context).
+# Throws on every rank when some rank has a problem (one reduction; none on a serial context). The reduction picks one
+# kind of exception (DimensionMismatch over ArgumentError) and the lowest rank with a problem of that kind; every rank
+# throws that kind: its own exception when it is of that kind, else one naming that rank (and its own problem, if any).
 function _agree_or_throw(problem, context::Context)
     n, base = nranks(context), nranks(context) + 1
     kind = problem === nothing ? 0 : problem isa DimensionMismatch ? 2 : 1
-    code = kind == 0 ? 0 : kind * base + (n - rank(context))       # the maximum: the kind, then the lowest rank
+    code = kind == 0 ? 0 : kind * base + (n - rank(context))
     agreed = global_max(code, context)
     agreed == 0 && return nothing
-    problem === nothing || throw(problem)
-    message = "rank $(n - agreed % base) refused the TransferPlan"
-    throw(agreed ÷ base == 2 ? DimensionMismatch(message) : ArgumentError(message))
+    chosen = agreed ÷ base
+    kind == chosen && throw(problem)
+    message = "rank $(n - agreed % base) refused the TransferPlan" * (problem === nothing ? "" : "; this rank: $(problem.msg)")
+    throw(chosen == 2 ? DimensionMismatch(message) : ArgumentError(message))
 end
 
 """The size of rank `r`'s local array (default: this rank's)."""

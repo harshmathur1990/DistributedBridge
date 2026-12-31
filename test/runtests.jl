@@ -124,6 +124,14 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         @test_throws ArgumentError scatter!(zeros(3, 5, 4), rand(Float32, 3, 5, 4), plan)
         @test_throws ArgumentError scatter!(zeros(Float32, 3, 5, 4), rand(3, 5, 4), plan)
         @test_throws ArgumentError gather!(rand(3, 5, 4), zeros(Float32, 3, 5, 4), plan)
+        # arguments of the wrong type are refused by the constructor itself (ArgumentError), not by dispatch
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (3, 5, 4); buffer = zeros(Float32, 60))
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, [3, 5, 4])
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (3, 5, 4); axes = (2.0, 3.0))
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (3, 5, 4); schedule = "batched")
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (3, 5, 4); threads = 1)
+        @test_throws ArgumentError TransferPlan(context, (5, 4), Float64, (3, 5, 4))
+        @test local_dims(TransferPlan(context, layout, Float64, (Int32(3), 5, 4); axes = (Int32(2), 3))) == (3, 5, 4)
         # an array beyond an Int is refused; on one rank there are no messages, so no Cint limit
         @test_throws ArgumentError TransferPlan(context, layout, Float64, (2^60, 5, 4))
         @test local_dims(TransferPlan(context, layout, Float64, (2^31, 5, 4))) == (2^31, 5, 4)

@@ -9,7 +9,8 @@ and Python packages are released together with the same version number.
   decomposed dimensions of an array; batched or sequential root schedule, one message per rank in rank order; packing
   buffers shareable between plans; each plan reserves its own MPI tag, and the ranks compare a digest of every plan
   (element type, dims, axes, layout, root, schedule, tag), so plans created in another order or with other arguments
-  fail on every rank; argument errors on one rank fail the creation on every rank; blocks beyond an MPI message's Cint
+  fail on every rank; argument errors on one rank (also arguments of the wrong type) fail the creation on every rank,
+  with the same kind of exception; blocks beyond an MPI message's Cint
   count are refused; a wrong array or a shrunk buffer found inside an execution aborts the job; no allocation per
   execution. Tested on 1-4 ranks against the serial reference, with the dot-product identity.
 - Julia: `Context` (`initialize_parallel` on `COMM_WORLD` or a given communicator, which it duplicates and frees; MPI

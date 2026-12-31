@@ -96,6 +96,24 @@ end
 check(refused(() -> TransferPlan(context, layout, Float64, (2, 8, 6);
                                  buffer = isroot(context) ? Vector{Float64}(undef, 3) : nothing), DimensionMismatch) == (n > 1),
       "a short buffer on the root")
+# arguments of the wrong type on one rank, which a typed signature would reject there alone (a TypeError or MethodError
+# before the constructor's reduction): a Float32 buffer on the root, and on the last rank dims as a Vector, axes of
+# floats, the schedule as a String, threads as an Int
+check(refused(() -> TransferPlan(context, layout, Float64, (2, 8, 6);
+                                 buffer = isroot(context) ? zeros(Float32, 96) : nothing), ArgumentError),
+      "a Float32 buffer on the root")
+last_ = r == n - 1
+for (label, make) in (("dims as a Vector", () -> TransferPlan(context, layout, Float64, last_ ? [2, 8, 6] : (2, 8, 6))),
+                      ("axes of floats", () -> TransferPlan(context, layout, Float64, (2, 8, 6); axes = last_ ? (2.0, 3.0) : (2, 3))),
+                      ("a String schedule", () -> TransferPlan(context, layout, Float64, (2, 8, 6); schedule = last_ ? "batched" : :batched)),
+                      ("threads as an Int", () -> TransferPlan(context, layout, Float64, (2, 8, 6); threads = last_ ? 1 : false)))
+    check(refused(make, ArgumentError), "$label on the last rank")
+end
+# two ranks refusing for different reasons at once (a short buffer on the root, axes on the last rank): every rank
+# throws the same kind, DimensionMismatch (on one rank, the axes come first: ArgumentError)
+check(refused(() -> TransferPlan(context, layout, Float64, (8, 6, 3); axes = r == n - 1 ? (2, 1) : (1, 2),
+                                 buffer = isroot(context) ? Vector{Float64}(undef, 3) : nothing),
+              n > 1 ? DimensionMismatch : ArgumentError), "different refusals on two ranks")
 # an argument refused on one rank only (the last rank's axes)
 check(refused(() -> TransferPlan(context, layout, Float64, (8, 6, 3); axes = r == n - 1 ? (2, 1) : (1, 2)), ArgumentError),
       "invalid axes on the last rank only")
