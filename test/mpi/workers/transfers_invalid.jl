@@ -14,5 +14,8 @@ bad_local = which == "local" && rank(context) == nranks(context) - 1
 gg = bad_global ? rand(2, 8, 5) : g
 xx = bad_local ? zeros(local_dims(plan) .+ (1, 0, 0)) : x
 op == "scatter" ? scatter!(xx, isroot(context) ? gg : nothing, plan) : gather!(isroot(context) ? gg : nothing, xx, plan)
+# ranks the bad array does not concern may finish their part of the execution (a gather's send, a scatter's receive)
+# before the abort reaches them: they wait here, which only the failing rank's abort ends (or, without it, the timeout)
+barrier(context)
 println("INVALID_NOT_ABORTED rank=$(rank(context))"); flush(stdout)
 finalize_parallel!(context)
