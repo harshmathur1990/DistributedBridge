@@ -122,6 +122,15 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         @test_throws DimensionMismatch scatter!(zeros(3, 4, 5), rand(3, 5, 4), plan)
         @test_throws DimensionMismatch scatter!(zeros(3, 5, 4), rand(3, 4, 5), plan)
         @test_throws ArgumentError scatter!(zeros(3, 5, 4), rand(Float32, 3, 5, 4), plan)
+        @test_throws ArgumentError scatter!(zeros(Float32, 3, 5, 4), rand(3, 5, 4), plan)
+        @test_throws ArgumentError gather!(rand(3, 5, 4), zeros(Float32, 3, 5, 4), plan)
+        # an array beyond an Int is refused; on one rank there are no messages, so no Cint limit
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (2^60, 5, 4))
+        @test local_dims(TransferPlan(context, layout, Float64, (2^31, 5, 4))) == (2^31, 5, 4)
+        # the digest the ranks compare: deterministic and order-sensitive
+        @test DistributedBridge._digest("Float64", 3, 5) == DistributedBridge._digest("Float64", 3, 5)
+        @test DistributedBridge._digest(12, 3) != DistributedBridge._digest(1, 23)
+        @test DistributedBridge._digest(6, 12) != DistributedBridge._digest(12, 6)
         # each plan reserves its own tag
         a = TransferPlan(context, layout, Float64, (3, 5, 4)); b = TransferPlan(context, layout, Float64, (3, 5, 4))
         @test b.tag == a.tag + 1

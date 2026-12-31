@@ -25,8 +25,13 @@ that it is still long enough; if it has shrunk, the root aborts the job (the oth
 ranks need none. `threads = true` packs and unpacks on the root with Julia threads (faster for large arrays; each
 execution then allocates its tasks).
 
-Creating a plan is collective: every rank of the context creates the same plans in the same order (each reserves its
-own MPI tag). Executions are collective too.
+Creating a plan is collective: every rank of the context creates the same plans, with the same arguments, in the same
+order (each reserves its own MPI tag). The ranks compare a digest of each plan (element type, `dims`, `axes`, the
+layout's size, grid and periodicity, the root, the schedule and the tag); an argument refused on one rank, or a plan
+that differs between ranks, fails the creation on every rank. Each rank's block is one MPI message, so it may hold at most
+`typemax(Cint)` elements; a larger block is refused (decompose over more ranks, or split the array). Executions are
+collective too: an array of the wrong size or element type, found once the other ranks may be waiting in the execution,
+aborts the job (on more than one rank), as a shrunk buffer does.
 
 The gather is the adjoint of the scatter: `⟨scatter(x), y⟩`, summed over the ranks, equals `⟨x, gather(y)⟩` on the root.
 """
@@ -51,27 +56,70 @@ function TransferPlan(context::Context, layout::CartesianLayout, ::Type{T}, dims
                       axes::NTuple{2,Integer} = (length(dims) - 1, length(dims)), schedule::Symbol = :batched,
                       buffer::Union{Nothing,Vector{T}} = nothing, threads::Bool = false) where {T,N}
     ax, ay = Int.(axes)
-    1 <= ax < ay <= length(dims) || throw(ArgumentError("axes $axes must be two increasing dimensions of $dims"))
-    (dims[ax], dims[ay]) == global_size(layout) ||
-        throw(DimensionMismatch("dimensions $axes of $dims are not the layout's $(global_size(layout))"))
-    nranks(layout) == nranks(context) ||
-        throw(ArgumentError("the layout has $(nranks(layout)) ranks, the context $(nranks(context))"))
-    schedule in (:batched, :sequential) || throw(ArgumentError("schedule must be :batched or :sequential"))
-    outer = (prod(dims[1:ax-1]; init = 1), prod(dims[ax+1:ay-1]; init = 1), prod(dims[ay+1:end]; init = 1))
-    counts = [prod(outer) * prod(local_size(layout, r)) for r in 0:nranks(layout)-1]
-    offsets = cumsum([0; counts[1:end-1]])
-    needed = schedule === :batched ? sum(counts) : maximum(counts)
+    # every check is made before any rank throws: one reduction tells each rank whether some rank refused, and which
+    # kind of error to throw, so none is left waiting in a later collective of the constructor
+    problem, counts = _plan_problem(context, layout, T, dims, ax, ay, schedule)
+    needed = problem !== nothing ? 0 : schedule === :batched ? sum(counts) : maximum(counts)
     uses_buffer = isroot(context) && nranks(context) > 1
-    # only the root checks its buffer: every rank learns the verdict before any throws, so none is left in a collective
-    short = uses_buffer && buffer !== nothing && length(buffer) < needed
-    any_rank(short, context) && throw(DimensionMismatch(short ? "buffer of $(length(buffer)) for $needed elements" :
-                                                                "the root's buffer is too short"))
+    if problem === nothing && uses_buffer && buffer !== nothing && length(buffer) < needed
+        problem = DimensionMismatch("the root's buffer of $(length(buffer)) elements for $needed")
+    end
+    _agree_or_throw(problem, context)
+    outer = (prod(dims[1:ax-1]; init = 1), prod(dims[ax+1:ay-1]; init = 1), prod(dims[ay+1:end]; init = 1))
+    offsets = cumsum([0; counts[1:end-1]])
+    grid, periodic = process_grid(layout), layout.periodic
+    descriptor = _digest(string(T), sizeof(T), N, dims..., ax, ay, global_size(layout)..., grid..., periodic...,
+                         root(context), String(schedule))
+    tag = _reserve_tags!(context, 1, descriptor)
     packing = !uses_buffer ? T[] : buffer === nothing ? Vector{T}(undef, needed) : buffer
-    tag = _reserve_tags!(context, 1)
     lx, ly = local_size(layout, rank(context))
     mine = ntuple(d -> d == ax ? lx : d == ay ? ly : dims[d], N)
     return TransferPlan{T,N}(context, layout, dims, mine, (ax, ay), outer, counts, offsets, schedule, packing,
                              [MPI.Request() for _ in 1:nranks(context)], MPI.Datatype(T), tag, threads)
+end
+
+# The first argument this rank refuses (an exception, not thrown) or nothing, and the elements of every rank's block.
+# The block sizes are computed with checked arithmetic; on more than one rank each block is one MPI message, whose count
+# MPI takes as a Cint.
+function _plan_problem(context::Context, layout::CartesianLayout, ::Type{T}, dims::Dims{N}, ax::Int, ay::Int,
+                       schedule::Symbol) where {T,N}
+    1 <= ax < ay <= N || return ArgumentError("axes ($ax, $ay) must be two increasing dimensions of $dims"), Int[]
+    (dims[ax], dims[ay]) == global_size(layout) ||
+        return DimensionMismatch("dimensions ($ax, $ay) of $dims are not the layout's $(global_size(layout))"), Int[]
+    nranks(layout) == nranks(context) ||
+        return ArgumentError("the layout has $(nranks(layout)) ranks, the context $(nranks(context))"), Int[]
+    schedule in (:batched, :sequential) || return ArgumentError("schedule must be :batched or :sequential"), Int[]
+    isbitstype(T) || return ArgumentError("the element type $T is not a bits type"), Int[]
+    all(>=(0), dims) || return ArgumentError("negative dimension in $dims"), Int[]
+    counts = Vector{Int}(undef, nranks(layout))
+    try
+        others = foldl(Base.checked_mul, (dims[d] for d in 1:N if d != ax && d != ay); init = 1)
+        for r in 0:nranks(layout)-1
+            counts[r+1] = Base.checked_mul(others, Base.checked_mul(local_size(layout, r)...))
+        end
+        foldl(Base.checked_add, counts; init = 0)          # the batched buffer
+    catch exception
+        exception isa OverflowError || rethrow()
+        return ArgumentError("the array $dims has more elements than an Int holds"), Int[]
+    end
+    largest = maximum(counts)
+    nranks(context) > 1 && largest > typemax(Cint) && return ArgumentError(
+        "a rank's block of $largest elements exceeds the $(typemax(Cint)) an MPI message holds: decompose over more " *
+        "ranks, or split the array"), Int[]
+    return nothing, counts
+end
+
+# Throws on every rank when some rank has a problem: the rank's own exception there, and the same kind of exception,
+# naming the rank that refused, on the others (one reduction; none on a serial context).
+function _agree_or_throw(problem, context::Context)
+    n, base = nranks(context), nranks(context) + 1
+    kind = problem === nothing ? 0 : problem isa DimensionMismatch ? 2 : 1
+    code = kind == 0 ? 0 : kind * base + (n - rank(context))       # the maximum: the kind, then the lowest rank
+    agreed = global_max(code, context)
+    agreed == 0 && return nothing
+    problem === nothing || throw(problem)
+    message = "rank $(n - agreed % base) refused the TransferPlan"
+    throw(agreed ÷ base == 2 ? DimensionMismatch(message) : ArgumentError(message))
 end
 
 """The size of rank `r`'s local array (default: this rank's)."""
@@ -92,7 +140,7 @@ buffer_length(plan::TransferPlan) =
 Every rank's block of the root's `global_array` (size `dims`; ignored, and may be `nothing`, on the other ranks) into its
 `local_array` (size `local_dims(plan)`).
 """
-function scatter!(local_array::DenseArray{T}, global_array, plan::TransferPlan{T}) where T
+function scatter!(local_array, global_array, plan::TransferPlan)
     context = plan.context
     _check_local(local_array, plan)
     if nranks(context) == 1
@@ -135,7 +183,7 @@ end
 Every rank's `local_array` into its block of the root's `global_array` (ignored, and may be `nothing`, on the other
 ranks). The adjoint of [`scatter!`](@ref).
 """
-function gather!(global_array, local_array::DenseArray{T}, plan::TransferPlan{T}) where T
+function gather!(global_array, local_array, plan::TransferPlan)
     context = plan.context
     _check_local(local_array, plan)
     if nranks(context) == 1
@@ -193,26 +241,34 @@ function _wait_all(plan::TransferPlan)
     return nothing
 end
 
-function _check_local(local_array, plan::TransferPlan)
+# The checks of an execution. A rank checks its arrays once the others may already wait for it in the execution (a
+# rank that throws there leaves them waiting), so on more than one rank a failed check aborts the job, as one rank alone
+# cannot tell the others; on one rank it only throws.
+function _check_local(local_array, plan::TransferPlan{T}) where T
+    local_array isa DenseArray{T} ||
+        _fail(ArgumentError("the local array must be a dense array of element type $T, not $(typeof(local_array))"), plan)
     size(local_array) == plan.local_dims ||
-        throw(DimensionMismatch("local array of size $(size(local_array)), not $(plan.local_dims)"))
+        _fail(DimensionMismatch("local array of size $(size(local_array)), not $(plan.local_dims)"), plan)
     return nothing
-end
-
-# Only the root packs, so only it can find its shared buffer shrunk, inside an execution the others have entered: it
-# aborts the job (on more than one process) rather than leave them waiting
-function _check_buffer(plan::TransferPlan)
-    length(plan.buffer) >= buffer_length(plan) && return nothing
-    failure = DimensionMismatch("the root's packing buffer shrank to $(length(plan.buffer)) of $(buffer_length(plan)) elements")
-    abort_on_rank_failure(failure, backtrace(), plan.context; label = "TRANSFER_PLAN_FAILURE")
-    throw(failure)
 end
 
 function _check_global(global_array, plan::TransferPlan{T}) where T
-    global_array isa DenseArray{T} || throw(ArgumentError("the root needs a dense global array of element type $T"))
+    global_array isa DenseArray{T} ||
+        _fail(ArgumentError("the root needs a dense global array of element type $T, not $(typeof(global_array))"), plan)
     size(global_array) == plan.dims ||
-        throw(DimensionMismatch("global array of size $(size(global_array)), not $(plan.dims)"))
+        _fail(DimensionMismatch("global array of size $(size(global_array)), not $(plan.dims)"), plan)
     return nothing
+end
+
+# only the root packs, so only it can find its shared buffer shrunk
+function _check_buffer(plan::TransferPlan)
+    length(plan.buffer) >= buffer_length(plan) && return nothing
+    _fail(DimensionMismatch("the root's packing buffer shrank to $(length(plan.buffer)) of $(buffer_length(plan)) elements"), plan)
+end
+
+@noinline function _fail(failure, plan::TransferPlan)
+    nranks(plan.context) > 1 && abort_on_rank_failure(failure, backtrace(), plan.context; label = "TRANSFER_PLAN_FAILURE")
+    throw(failure)
 end
 
 # Copies rank r's block between the global array and `packed` from offset `offset` (its local array's order):

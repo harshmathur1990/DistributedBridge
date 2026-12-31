@@ -35,9 +35,22 @@ the root with Julia threads, which is faster for large arrays; an execution then
 the lent `Vector`, not its memory, so its owner may grow it with `resize!` for another plan; if it has shrunk below the
 plan's need, the root aborts the job at the next execution, since the other ranks are already waiting for it.
 
-Each plan reserves its own MPI tag from the context when it is created. Creating a plan is collective (every rank
-creates the same plans in the same order; a rank that does otherwise makes the creation fail on every rank), and so is
-executing one. A plan the root cannot build (its buffer too short) fails on every rank, never only on the root.
+Each plan reserves its own MPI tag from the context when it is created. Creating a plan is collective: every rank
+creates the same plans, with the same arguments, in the same order. The ranks compare, in one reduction, the first free
+tag and a digest of the plan (element type, `dims`, `axes`, the layout's size, grid and periodicity, the root and the
+schedule), so plans created in another order, or with other arguments, on some rank fail on every rank; the tag is
+taken only when they agree, so a refused creation leaves the context usable. Every argument check runs before any rank
+throws: an argument refused on one rank (a buffer too short on the root, axes that do not fit) fails the creation on
+every rank, with the same kind of exception, never leaving the others in a later collective.
+
+Each rank's block travels as one MPI message, whose count MPI takes as a `Cint`: a block of more than
+`typemax(Cint)` elements (2³¹ − 1) is refused at creation (decompose over more ranks, or split the array). The sizes
+are computed with checked arithmetic, so an array whose element count overflows an `Int` is refused too.
+
+Executing a plan is collective too. Once a rank is inside an execution the others may already be waiting for it, so a
+check that fails there aborts the job (on more than one rank) instead of throwing on that rank alone: an array of the
+wrong size or element type (the root's global array, any rank's local array), or a shared buffer shrunk below the plan's
+need. On one rank these only throw.
 
 ## Adjoint
 
@@ -50,5 +63,9 @@ The serial suite runs both on a serial context, with the decomposed axes at the 
 the argument errors and the tag reservation. `test/mpi/workers/transfers.jl` runs on 1–4 ranks: scatter and gather
 against each rank's block of the global array, for both schedules, Float64 and Int32, threaded and not, the decomposed
 axes at the end and inside, uneven blocks; the dot-product identity; no allocation in an execution after a warm-up;
-plans sharing a buffer, also after it was grown; and a buffer too short on the root failing on every rank.
-`transfers_shrunk.jl` shrinks a shared buffer after its plan was created; the root's abort must end the job.
+one `Vector` lent to two plans, grown between their creations, with their scatters and gathers alternating; and
+creations refused on every rank together (a short root buffer, an argument refused on one rank only, plans created in
+another order or with another schedule or element type on one rank, a block beyond a `Cint`, an array beyond an `Int`),
+after which the context still creates working plans. `transfers_shrunk.jl` shrinks a shared buffer after its plan was
+created, and `transfers_invalid.jl` passes a wrong-sized global array on the root, or local array on the last rank, to a
+scatter and to a gather; the failing rank's abort must end the job, not leave it to the timeout.

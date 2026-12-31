@@ -1,7 +1,9 @@
 # TransferPlan on every rank of COMM_WORLD: scatter and gather against the serial reference (each rank's block of the
 # global array, computed here), for both schedules, the decomposed axes at the end and inside the array, uneven
-# blocks, Float64 and Int32, threaded packing, and a buffer shared by two plans; the dot-product identity
-# <scatter(x), y> = <x, gather(y)>; and no allocation in an execution after a warm-up (threads off).
+# blocks, Float64 and Int32, threaded packing, and one Vector lent to two plans; the dot-product identity
+# <scatter(x), y> = <x, gather(y)>; no allocation in an execution after a warm-up (threads off); and creations refused
+# on every rank together: a short root buffer, an argument refused on one rank, plans created in another order or with
+# another schedule or element type on one rank, blocks beyond an MPI message's Cint count, arrays beyond an Int.
 using DistributedBridge
 using Random
 
@@ -52,28 +54,68 @@ for (dims, axes) in (((3, 7, 5), (2, 3)), ((7, 5), (1, 2)), ((2, 9, 6, 4), (2, 3
     end
 end
 
-# two plans sharing the root's buffer, used one after the other
+# one Vector lent to two plans: p2 is built with it, then it is grown with resize! and p3, which needs more, is built
+# with the same Vector; scatters and gathers of the two alternate, each checked against the serial reference
 layout = CartesianLayout(context, (8, 6))
 p1 = TransferPlan(context, layout, Float64, (2, 8, 6))
 shared = Vector{Float64}(undef, max(buffer_length(p1), 1))
 p2 = TransferPlan(context, layout, Float64, (2, 8, 6); buffer = isroot(context) ? shared : nothing)
-p3 = TransferPlan(context, layout, Float64, (8, 6, 3); axes = (1, 2), buffer = isroot(context) ? Vector{Float64}(undef, 3 * 48) : nothing)
-g1 = reshape(collect(1.0:96.0), 2, 8, 6); g3 = reshape(collect(1.0:144.0), 8, 6, 3)
-x1 = zeros(local_dims(p2)); x3 = zeros(local_dims(p3))
-scatter!(x1, isroot(context) ? g1 : nothing, p2); scatter!(x3, isroot(context) ? g3 : nothing, p3)
-check(x1 == block(g1, p2, r) && x3 == block(g3, p3, r), "plans with given buffers")
-# a shared buffer grown with resize! for a larger plan keeps serving both (shrunk, see transfers_shrunk.jl)
-isroot(context) && n > 1 && resize!(shared, 2 * length(shared))
-scatter!(x1, isroot(context) ? g1 : nothing, p2)
-check(x1 == block(g1, p2, r), "a grown shared buffer")
-# a buffer too short on the root fails on every rank, none left waiting in the constructor's collectives
-failed = try
-    TransferPlan(context, layout, Float64, (2, 8, 6); buffer = isroot(context) ? Vector{Float64}(undef, 3) : nothing)
-    false
-catch exception
-    exception isa DimensionMismatch || rethrow()
-    true
+p3_length = isroot(context) && n > 1 ? 3 * 48 : 1                 # what p3 (8, 6, 3) needs on the root, batched
+isroot(context) && resize!(shared, max(length(shared), p3_length))
+p3 = TransferPlan(context, layout, Float64, (8, 6, 3); axes = (1, 2), buffer = isroot(context) ? shared : nothing)
+check(!isroot(context) || n == 1 || (p2.buffer === shared && p3.buffer === shared), "the plans hold the lent Vector")
+g2 = reshape(collect(1.0:96.0), 2, 8, 6); g3 = reshape(collect(1.0:144.0), 8, 6, 3)
+x2 = zeros(local_dims(p2)); x3 = zeros(local_dims(p3))
+for round in 1:3
+    scatter!(x2, isroot(context) ? g2 .+ round : nothing, p2)
+    check(x2 == block(g2 .+ round, p2, r), "p2 scatter, round $round, with the shared buffer")
+    scatter!(x3, isroot(context) ? g3 .* round : nothing, p3)
+    check(x3 == block(g3 .* round, p3, r), "p3 scatter, round $round, with the shared buffer")
+    y2 = fill(Float64(100r + round), local_dims(p2)); y3 = fill(Float64(-100r - round), local_dims(p3))
+    h2 = zeros(2, 8, 6); h3 = zeros(8, 6, 3)
+    gather!(isroot(context) ? h2 : nothing, y2, p2)
+    gather!(isroot(context) ? h3 : nothing, y3, p3)
+    if isroot(context)
+        for q in 0:n-1
+            xs_, ys_ = local_ranges(layout, q)
+            check(all(==(100q + round), h2[:, xs_, ys_]), "p2 gather, round $round, block of rank $q")
+            check(all(==(-100q - round), h3[xs_, ys_, :]), "p3 gather, round $round, block of rank $q")
+        end
+    end
 end
-check(failed == (n > 1), "a short buffer on the root was $(failed ? "refused" : "accepted") on $n ranks")
+# every rank refuses together, and none is left waiting in a later collective of the constructor:
+# a buffer too short on the root (DimensionMismatch everywhere)
+function refused(f, kind)
+    try
+        f(); return false
+    catch exception
+        exception isa kind || rethrow()
+        return true
+    end
+end
+check(refused(() -> TransferPlan(context, layout, Float64, (2, 8, 6);
+                                 buffer = isroot(context) ? Vector{Float64}(undef, 3) : nothing), DimensionMismatch) == (n > 1),
+      "a short buffer on the root")
+# an argument refused on one rank only (the last rank's axes)
+check(refused(() -> TransferPlan(context, layout, Float64, (8, 6, 3); axes = r == n - 1 ? (2, 1) : (1, 2)), ArgumentError),
+      "invalid axes on the last rank only")
+# plans created in a different order on different ranks: (6, 8, 6) then (12, 8, 6) on rank 0, the reverse elsewhere.
+# The first tags agree, the plans do not: both creations fail on every rank
+first_, second_ = r == 0 ? ((6, 8, 6), (12, 8, 6)) : ((12, 8, 6), (6, 8, 6))
+for dims in (first_, second_)
+    check(refused(() -> TransferPlan(context, layout, Float64, dims), ArgumentError) == (n > 1), "plans created in another order")
+end
+# the same dims but another schedule, or another element type, on rank 0
+check(refused(() -> TransferPlan(context, layout, Float64, (2, 8, 6); schedule = r == 0 ? :sequential : :batched),
+              ArgumentError) == (n > 1), "another schedule on rank 0")
+check(refused(() -> TransferPlan(context, layout, r == 0 ? Float32 : Float64, (2, 8, 6)), ArgumentError) == (n > 1),
+      "another element type on rank 0")
+# the failed creations took no tag: a plan created now works
+p4 = TransferPlan(context, layout, Float64, (2, 8, 6))
+x4 = zeros(local_dims(p4)); scatter!(x4, isroot(context) ? g2 : nothing, p4)
+check(x4 == block(g2, p4, r), "a plan created after the refused ones")
+# blocks beyond an MPI message's Cint count, and arrays beyond an Int, are refused before anything is allocated
+check(refused(() -> TransferPlan(context, layout, Float64, (2^31, 8, 6)), ArgumentError) == (n > 1), "a block beyond Cint")
+check(refused(() -> TransferPlan(context, layout, Float64, (2^60, 8, 6)), ArgumentError), "an array beyond an Int")
 finalize_parallel!(context)
 r == 0 && (println("TRANSFERS_OK ranks=$n"); flush(stdout))

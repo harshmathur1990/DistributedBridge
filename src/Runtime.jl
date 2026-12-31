@@ -229,15 +229,32 @@ function with_rank_failure_abort(f, context::Context; label::AbstractString = "R
     end
 end
 
-# `count` consecutive MPI tags for a plan of the context, the same on every rank: plans are created collectively, in the
-# same order on every rank, and the check (a reduction) makes a rank that created them in another order fail at once
-function _reserve_tags!(context::Context, count::Integer)
+# `count` consecutive MPI tags for a plan of the context, the same on every rank. Plans are created collectively, in the
+# same order on every rank: one reduction compares the first free tag and `descriptor` (a deterministic digest of
+# everything the plan's messages depend on: see _digest) across the ranks, so a rank that created other plans, or the
+# same plans in another order, makes the creation fail on every rank. The tags are taken only when every rank agrees.
+function _reserve_tags!(context::Context, count::Integer, descriptor::UInt64)
     base = context.next_tag
     base + count - 1 <= _LAST_TAG || throw(ArgumentError("the context has no $count MPI tags left (it reserved $(base - 1))"))
-    context.next_tag += count
     if context.parallel
-        global_min(base, context) == global_max(base, context) || throw(ArgumentError(
-            "ranks reserved different MPI tags: create the context's plans in the same order on every rank"))
+        d = Int64(descriptor >> 1)                          # 63 bits, so the negation cannot overflow
+        extremes = global_max!(Int64[base, d, -base, -d], context)   # maxima, and minima as -max(-x)
+        extremes[1] == -extremes[3] && extremes[2] == -extremes[4] || throw(ArgumentError(
+            "ranks created different plans, or the same plans in another order: create the context's plans in the same " *
+            "order, with the same arguments, on every rank"))
     end
+    context.next_tag += count
     return base
+end
+
+# FNV-1a over the bytes of the values: the same on every process (unlike `hash`, which hashes a Symbol by its address)
+function _digest(values...)
+    h = 0xcbf29ce484222325
+    for value in values
+        for byte in (value isa AbstractString ? codeunits(value) : reinterpret(UInt8, [Int64(value)]))
+            h = (h ⊻ byte) * 0x100000001b3
+        end
+        h = (h ⊻ 0xff) * 0x100000001b3                     # a separator, so (12, 3) and (1, 23) differ
+    end
+    return h
 end
