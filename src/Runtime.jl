@@ -247,14 +247,36 @@ function _reserve_tags!(context::Context, count::Integer, descriptor::UInt64)
     return base
 end
 
-# FNV-1a over the bytes of the values: the same on every process (unlike `hash`, which hashes a Symbol by its address)
+# FNV-1a over the bytes of the values: the same on every process (unlike `hash`, which hashes a Symbol by its address).
+# A vector of integers counts as its elements in order, then a separator of its own, so ([1, 2], 3) and ([1], 2, 3)
+# differ.
 function _digest(values...)
     h = 0xcbf29ce484222325
     for value in values
-        for byte in (value isa AbstractString ? codeunits(value) : reinterpret(UInt8, [Int64(value)]))
-            h = (h ⊻ byte) * 0x100000001b3
+        if value isa AbstractVector
+            for x in value
+                h = _digest_bytes(h, x)
+            end
+            h = (h ⊻ 0xfe) * 0x100000001b3
+        else
+            h = _digest_bytes(h, value)
         end
-        h = (h ⊻ 0xff) * 0x100000001b3                     # a separator, so (12, 3) and (1, 23) differ
     end
     return h
+end
+
+# the bytes of a string, or of an integer as an Int64 (least significant first), then a separator, so (12, 3) and
+# (1, 23) differ
+function _digest_bytes(h::UInt64, value)
+    if value isa AbstractString
+        for byte in codeunits(value)
+            h = (h ⊻ byte) * 0x100000001b3
+        end
+    else
+        x = reinterpret(UInt64, Int64(value))
+        for k in 0:7
+            h = (h ⊻ ((x >> (8k)) & 0xff)) * 0x100000001b3
+        end
+    end
+    return (h ⊻ 0xff) * 0x100000001b3
 end

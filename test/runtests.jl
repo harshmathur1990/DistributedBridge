@@ -196,6 +196,51 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         end
     end
 
+    @testset "IrregularExchangePlan, PieceTransferPlan and SegmentReducePlan on a serial context" begin
+        context = serial_context()
+        # vectors of integers digest element by element, apart from the values around them
+        @test DistributedBridge._digest([1, 2], 3) != DistributedBridge._digest([1], 2, 3)
+        @test DistributedBridge._digest(12, 3) == DistributedBridge._digest(12, 3)
+        plan = IrregularExchangePlan(context, Float64, [3], [3])
+        @test plan.datatype == DistributedBridge.MPI.DATATYPE_NULL       # no messages: no MPI needed
+        send_buffer(plan, 0) .= [1.0, 2.0, 3.0]
+        @test exchange!(plan) === plan && receive_buffer(plan, 0) == [1.0, 2.0, 3.0]
+        receive_buffer(plan, 0) .= [4.0, 5.0, 6.0]
+        @test exchange_adjoint!(plan) === plan && send_buffer(plan, 0) == [4.0, 5.0, 6.0]
+        @test (@allocated exchange!(plan)) == 0
+        @test_throws ArgumentError send_buffer(plan, 1)
+        @test_throws DimensionMismatch IrregularExchangePlan(context, Float64, [3], [2])
+        @test_throws DimensionMismatch IrregularExchangePlan(context, Float64, [3, 1], [3, 1])
+        @test_throws ArgumentError IrregularExchangePlan(context, Float64, [-1], [-1])
+        @test_throws ArgumentError IrregularExchangePlan(context, Float64, (3,), (3,))
+        @test_throws ArgumentError IrregularExchangePlan(context, Vector{Float64}, [3], [3])
+        # pieces on one rank: the root owns them all, nothing moves
+        pieces = PieceTransferPlan(context, Float16, [2, 0, 5], [0:0, 0:0, 0:0])
+        @test local_pieces(pieces) == [1, 2, 3] && isempty(pieces.buffer) && pieces.datatype == DistributedBridge.MPI.DATATYPE_NULL
+        @test send_pieces!(pieces, [Float16[1, 2], Float16[], Float16[1, 2, 3, 4, 5]]) === nothing
+        @test_throws ArgumentError receive_piece!(pieces, 1)              # the root of a scatter receives nothing
+        @test_throws ArgumentError PieceTransferPlan(context, Float64, [1], [0:1])
+        @test_throws ArgumentError PieceTransferPlan(context, Float64, [1], [0:0]; direction = :both)
+        @test_throws DimensionMismatch PieceTransferPlan(context, Float64, [1, 2], [0:0])
+        @test_throws ArgumentError PieceTransferPlan(context, Float64, [1], [0:0]; buffer = zeros(Float32, 4))
+        # the segments summed on one rank: the contributions in the caller's order
+        segments = SegmentReducePlan(context, Float64, [2, 3], [0:0, 0:0])
+        @test reduce_segments(segments) == [1, 2] && local_pieces(segments) == [1, 2]
+        for round in 1:2, s in reduce_segments(segments)
+            a = segment_accumulator!(segments, s)
+            @test a == zeros(length(a))
+            a .+= s; a .+= 0.5
+            @test ordered_segment_reduce!(segments, s) == fill(s + 0.5, length(a))
+        end
+        @test_throws ArgumentError ordered_segment_reduce!(segments, 1)    # the accumulator comes first
+        @test_throws ArgumentError segment_accumulator!(segments, 2)       # out of order
+        @test_throws ArgumentError SegmentReducePlan(context, Float64, [1, 1], [0:0, 0:-1])
+        # the tags: one per plan
+        a = IrregularExchangePlan(context, Float64, [1], [1]); b = PieceTransferPlan(context, Float64, [1], [0:0])
+        c = SegmentReducePlan(context, Float64, [1], [0:0])
+        @test b.tag == a.tag + 1 && c.tag == b.tag + 1
+    end
+
     @testset "MPI test harness" begin
         include("mpi/harness.jl")
         # a command that ends, one that fails and one that never ends; the last must be killed and reported
