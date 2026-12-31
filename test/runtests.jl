@@ -144,6 +144,50 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         @test b.tag == a.tag + 1
     end
 
+    @testset "HaloExchangePlan on a serial context" begin
+        context = serial_context()
+        g = reshape(collect(1.0:40.0), 2, 5, 4)
+        # the padded index i of extent n + 2w reads index f(i - w): clamped (replicate), wrapped (periodic), or zero
+        pad(g, w, f) = [let (a, b) = (f(i - w, 5), f(j - w, 4)); a == 0 || b == 0 ? 0.0 : g[k, a, b] end
+                        for k in 1:2, i in 1:5+2w, j in 1:4+2w]
+        for (periodic, boundary, f) in (((false, false), :replicate, (i, n) -> clamp(i, 1, n)),
+                                        ((false, false), :zero, (i, n) -> 1 <= i <= n ? i : 0),
+                                        ((true, true), :replicate, (i, n) -> mod1(i, n))), w in (1, 2)
+            layout = CartesianLayout(context, (5, 4); periodic = periodic)
+            plan = HaloExchangePlan(context, layout, Float64, (2, 5, 4); width = w, boundary = boundary)
+            @test local_dims(plan) == (2, 5, 4) && padded_dims(plan) == (2, 5 + 2w, 4 + 2w)
+            p = fill(-1.0, padded_dims(plan))
+            @test exchange_halos!(p, g, plan) === p && p == pad(g, w, f)
+            # the adjoint: the dot-product identity, and each value's cotangent the sum over the padded indices that read it
+            y = rand(padded_dims(plan)...); x = zeros(2, 5, 4)
+            @test exchange_halos_adjoint!(x, copy(y), plan) === x
+            @test sum(p .* y) ≈ sum(g .* x)
+            e = zeros(2, 5, 4); e[2, 1, 1] = 1.0
+            @test x[2, 1, 1] ≈ sum(pad(e, w, f) .* y)
+            q = copy(y)
+            @test (@allocated exchange_halos!(p, g, plan)) == 0 && (@allocated exchange_halos_adjoint!(x, q, plan)) == 0
+        end
+        # a halo along one axis only
+        plan = HaloExchangePlan(context, CartesianLayout(context, (5, 4)), Float64, (2, 5, 4); width = (2, 0))
+        p = zeros(padded_dims(plan)); exchange_halos!(p, g, plan)
+        @test padded_dims(plan) == (2, 9, 4) && p[:, 1, :] == g[:, 1, :] && p[:, 9, :] == g[:, 5, :] && p[:, 3:7, :] == g
+        layout = CartesianLayout(context, (5, 4))
+        @test_throws ArgumentError HaloExchangePlan(context, layout, Float64, (2, 5, 4); width = 5)
+        @test_throws ArgumentError HaloExchangePlan(context, layout, Float64, (2, 5, 4); width = -1)
+        @test_throws ArgumentError HaloExchangePlan(context, layout, Float64, (2, 5, 4); boundary = :periodic)
+        @test_throws ArgumentError HaloExchangePlan(context, layout, Float64, (2, 5, 4); width = 1.0)
+        @test_throws ArgumentError HaloExchangePlan(context, layout, Float64, (2, 5, 4); boundary = "zero")
+        @test_throws DimensionMismatch HaloExchangePlan(context, layout, Float64, (2, 4, 5))
+        @test_throws ArgumentError HaloExchangePlan(context, (5, 4), Float64, (2, 5, 4))
+        plan = HaloExchangePlan(context, layout, Float64, (2, 5, 4))
+        @test_throws DimensionMismatch exchange_halos!(zeros(2, 7, 5), g, plan)
+        @test_throws DimensionMismatch exchange_halos_adjoint!(zeros(2, 5, 3), zeros(2, 7, 6), plan)
+        @test_throws ArgumentError exchange_halos!(zeros(Float32, 2, 7, 6), g, plan)
+        # one rank without periodic axes sends nothing: no buffers, and no Cint limit
+        @test isempty(plan.send) && local_dims(HaloExchangePlan(context, layout, Float64, (2^31, 5, 4))) == (2^31, 5, 4)
+        @test HaloExchangePlan(context, layout, Float64, (2, 5, 4)).tag == plan.tag + 2
+    end
+
     @testset "MPI test harness" begin
         include("mpi/harness.jl")
         # a command that ends, one that fails and one that never ends; the last must be killed and reported

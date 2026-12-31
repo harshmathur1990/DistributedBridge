@@ -145,7 +145,8 @@ end
 # Throws on every rank when some rank has a problem (one reduction; none on a serial context). The reduction picks one
 # kind of exception (DimensionMismatch over ArgumentError) and the lowest rank with a problem of that kind; every rank
 # throws that kind: its own exception when it is of that kind, else one naming that rank (and its own problem, if any).
-function _agree_or_throw(problem, context::Context)
+# `what`: the kind of plan, for the message.
+function _agree_or_throw(problem, context::Context; what::String = "TransferPlan")
     n, base = nranks(context), nranks(context) + 1
     kind = problem === nothing ? 0 : problem isa DimensionMismatch ? 2 : 1
     code = kind == 0 ? 0 : kind * base + (n - rank(context))
@@ -153,7 +154,7 @@ function _agree_or_throw(problem, context::Context)
     agreed == 0 && return nothing
     chosen = agreed ÷ base
     kind == chosen && throw(problem)
-    message = "rank $(n - agreed % base) refused the TransferPlan" * (problem === nothing ? "" : "; this rank: $(problem.msg)")
+    message = "rank $(n - agreed % base) refused the $what" * (problem === nothing ? "" : "; this rank: $(problem.msg)")
     throw(chosen == 2 ? DimensionMismatch(message) : ArgumentError(message))
 end
 
