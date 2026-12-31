@@ -5,7 +5,8 @@ Distributed array communication for Julia applications, and the Julia side of th
 
 The package is being extracted from FFNOML; see `docs/design/phase0-audit.md` for the planned API. Available: the
 communication [`Context`](@ref), collectives on it, [`CartesianLayout`](@ref) decompositions, and
-[`TransferPlan`](@ref) scatter and gather between the root and the ranks.
+[`TransferPlan`](@ref) scatter and gather between the root and the ranks, and [`HaloExchangePlan`](@ref) halo exchanges
+with their adjoints.
 """
 module DistributedBridge
 
@@ -18,10 +19,12 @@ export barrier, broadcast_object, broadcast_buffer!, global_sum, global_max, glo
 export CartesianLayout, global_size, process_grid, coordinates, rank_at, local_ranges, local_size, owner, global_index,
     local_index, neighbour
 export TransferPlan, local_dims, buffer_length, scatter!, gather!
+export HaloExchangePlan, padded_dims, exchange_halos!, exchange_halos_adjoint!
 
 include("Runtime.jl")
 include("Collectives.jl")
 include("Layouts.jl")
 include("Transfers.jl")
+include("HaloExchange.jl")
 
 end

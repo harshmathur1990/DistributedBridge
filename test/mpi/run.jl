@@ -17,7 +17,8 @@ mpiexec = MPI.mpiexec()
 # of several contexts leaves the others working, in either order; threads, the thread rules; deferred, the last context
 # closed off the thread that initialized MPI; transfers, scatter and gather plans (transfers_shrunk: a shrunk shared
 # buffer aborts the job; transfers_invalid: a wrong-sized global array on the root, or local array on the last rank,
-# aborts the job from that rank, in a scatter and in a gather). Every worker gets the requested rank count as its first argument and runs with 2 Julia threads.
+# aborts the job from that rank, in a scatter and in a gather); halos, halo exchange plans and their adjoints
+# (halos_invalid: a wrong-sized padded block on the last rank aborts the job, forward and adjoint). Every worker gets the requested rank count as its first argument and runs with 2 Julia threads.
 cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
          ("stall.jl", 2, :timeout, "STALL_REACHED", 60, String[], nothing),
          ("failure.jl", 2, :failed, "FAILURE_INJECTED", timeout, String[], nothing),
@@ -38,7 +39,10 @@ cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) 
          [("transfers.jl", r, :ok, "TRANSFERS_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
          ("transfers_shrunk.jl", 3, :failed, "TRANSFER_PLAN_FAILURE rank=0 of 3", 120, String[], "SHRUNK_NOT_ABORTED"),
          [("transfers_invalid.jl", 3, :failed, "TRANSFER_PLAN_FAILURE rank=$(w == "global" ? 0 : 2) of 3", 120, [w, o],
-           "INVALID_NOT_ABORTED") for w in ("global", "local") for o in ("scatter", "gather")]...]
+           "INVALID_NOT_ABORTED") for w in ("global", "local") for o in ("scatter", "gather")]...,
+         [("halos.jl", r, :ok, "HALOS_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
+         [("halos_invalid.jl", 3, :failed, "HALO_PLAN_FAILURE rank=2 of 3", 120, [o], "INVALID_NOT_ABORTED")
+          for o in ("forward", "adjoint")]...]
 
 failed = 0
 for (worker, ranks, expected, marker, limit, extra, forbidden) in cases

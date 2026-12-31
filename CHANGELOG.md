@@ -5,6 +5,13 @@ and Python packages are released together with the same version number.
 
 ## Unreleased
 
+- Julia: `HaloExchangePlan` with `exchange_halos!` and its adjoint `exchange_halos_adjoint!`: each rank's block of a
+  `CartesianLayout` padded by `width = (wx, wy)` (0 for a halo along one dimension) from its neighbours, the x stage then
+  the y stage across the padded x extent (corners through the y stage), the adjoint in reverse; open edges `:replicate`
+  or `:zero`, periodic axes from the layout (a rank its own neighbour copies without MPI); one blocking send-receive per
+  direction, one MPI tag per plan, the same collective creation, digest and refusals as a `TransferPlan`; no
+  allocation per execution. Tested on 1-4 ranks against the serial reference and the serial transpose, with the
+  dot-product identity.
 - Julia: threaded packing (`threads = true`) uses one task per 2²⁰ values copied (rounded down; tasks take whole runs, so
   2²⁰ per task on average), at most one per thread and per contiguous run: copies below 2·2²⁰ values and single runs
   allocate nothing, and a batched execution copies every rank's block in one split loop, so its tasks no longer grow
