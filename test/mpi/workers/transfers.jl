@@ -46,11 +46,27 @@ for (dims, axes) in (((3, 7, 5), (2, 3)), ((7, 5), (1, 2)), ((2, 9, 6, 4), (2, 3
     lhs = global_sum(sum(Float64.(x) .* Float64.(y)), context)
     rhs = broadcast_object(isroot(context) ? sum(Float64.(g) .* Float64.(gathered)) : nothing, context)
     check(isapprox(lhs, rhs; rtol = 1e-12), "dot-product identity: $lhs vs $rhs ($label)")
-    if !threads
-        scatter!(x, isroot(context) ? g : nothing, plan); gather!(isroot(context) ? gathered : nothing, y, plan)
-        a = scatter_allocations(x, isroot(context) ? g : nothing, plan)
-        b = gather_allocations(isroot(context) ? gathered : nothing, y, plan)
-        check(a == 0 && b == 0, "an execution allocated $a (scatter) and $b (gather) bytes ($label)")
+    # these arrays are below a task's share of values: no allocation, threads on or off
+    scatter!(x, isroot(context) ? g : nothing, plan); gather!(isroot(context) ? gathered : nothing, y, plan)
+    a = scatter_allocations(x, isroot(context) ? g : nothing, plan)
+    b = gather_allocations(isroot(context) ? gathered : nothing, y, plan)
+    check(a == 0 && b == 0, "an execution allocated $a (scatter) and $b (gather) bytes ($label)")
+end
+
+# A large array with threads on (3 x 2^20 values): right blocks, and the root's allocations bounded by its tasks (at most
+# one per thread and a few hundred bytes each), not growing with the number of ranks; none on the other ranks.
+let dims = (3, 1024, 1024), layout = CartesianLayout(context, (1024, 1024))
+    for schedule in (:batched, :sequential)
+        plan = TransferPlan(context, layout, Float64, dims; schedule = schedule, threads = true)
+        g = isroot(context) ? reshape(collect(1.0:prod(dims)), dims) : nothing
+        x = zeros(local_dims(plan)); h = isroot(context) ? zeros(dims) : nothing
+        scatter!(x, g, plan); gather!(h, x, plan)
+        xs, ys = local_ranges(layout, r)
+        check(x == reshape(collect(1.0:prod(dims)), dims)[:, xs, ys], "large threaded scatter ($schedule)")
+        check(!isroot(context) || h == g, "large threaded gather ($schedule)")
+        a = scatter_allocations(x, g, plan); b = gather_allocations(h, x, plan)
+        limit = isroot(context) ? 2048 * Threads.nthreads() * (schedule === :batched ? 1 : n) : 0
+        check(a <= limit && b <= limit, "large threaded $schedule execution allocated $a and $b bytes (limit $limit)")
     end
 end
 

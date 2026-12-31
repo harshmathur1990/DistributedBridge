@@ -5,6 +5,9 @@ and Python packages are released together with the same version number.
 
 ## Unreleased
 
+- Julia: threaded packing (`threads = true`) uses one task per 2²⁰ values copied, at most one per thread: smaller copies
+  allocate nothing, and a batched execution copies every rank's block in one split loop, so its tasks no longer grow
+  with the number of ranks. The MPI tests check allocations with threads on.
 - Julia: `TransferPlan` with `scatter!` and `gather!` between the root and the blocks of a `CartesianLayout`, for any two
   decomposed dimensions of an array; batched or sequential root schedule, one message per rank in rank order; packing
   buffers shareable between plans; each plan reserves its own MPI tag, and the ranks compare a digest of every plan
