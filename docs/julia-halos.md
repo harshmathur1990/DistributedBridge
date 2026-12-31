@@ -46,9 +46,11 @@ into its centre, which is then copied to `values_bar`. Summed over the ranks, `â
 ## Messages
 
 Each stage is two blocking send-receives per rank, one per direction: a rank sends its edge strip to one neighbour and
-receives the other neighbour's, then the other way. A strip is one MPI message, so on more than one rank it may hold at
-most `typemax(Cint)` elements; larger strips are refused at creation. The plan holds one send and two receive buffers
-of the largest strip (none on a rank without neighbours).
+receives the other neighbour's, then the other way. A strip sent to another rank is one MPI message, so it may hold at
+most `typemax(Cint)` elements; larger strips are refused at creation (a strip a rank copies to itself, or a stage
+without halo or neighbours, has no such limit). The plan holds one send and two receive buffers of the largest strip
+among the stages that have a halo and a neighbour (none when no stage has both), and an MPI datatype only when it
+sends to other ranks: a plan on a serial context needs no MPI at all.
 
 Creating a plan is collective, as for a `TransferPlan`: every rank creates the same plans with the same arguments in the
 same order; each reserves its own MPI tag, and the ranks compare a digest of the plan (element type, `dims`, `axes`,

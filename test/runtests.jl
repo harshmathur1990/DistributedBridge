@@ -186,6 +186,14 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         # one rank without periodic axes sends nothing: no buffers, and no Cint limit
         @test isempty(plan.send) && local_dims(HaloExchangePlan(context, layout, Float64, (2^31, 5, 4))) == (2^31, 5, 4)
         @test HaloExchangePlan(context, layout, Float64, (2, 5, 4)).tag == plan.tag + 2
+        # a serial plan creates no MPI datatype (MPI may not be initialized; Float16 has none until it is), also when it
+        # copies to itself along periodic axes, and takes one tag
+        for periodic in ((false, false), (true, true))
+            h = HaloExchangePlan(context, CartesianLayout(context, (4, 4); periodic = periodic), Float16, (4, 4))
+            @test h.datatype == DistributedBridge.MPI.DATATYPE_NULL
+            p = zeros(Float16, padded_dims(h)); v = Float16.(reshape(1:16, 4, 4))
+            @test exchange_halos!(p, v, h)[2:5, 2:5] == v && p[1, 2:5] == (periodic[1] ? v[4, :] : v[1, :])
+        end
     end
 
     @testset "MPI test harness" begin

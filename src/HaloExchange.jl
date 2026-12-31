@@ -25,10 +25,11 @@ to the rank its values came from and is added to the columns (rows) they were co
 columns' sum is added to the edge column (`:replicate`) or dropped (`:zero`).
 
 Each rank sends at most two messages per stage, to its two neighbours along that axis, and receives two (one blocking
-send-receive per direction; a rank that is its own neighbour copies without MPI). On more than one rank each strip is
-one MPI message, so it may hold at most `typemax(Cint)` elements, and
-every rank must own at least `wx` x and `wy` y indices (the values of a halo come from the next rank only); larger
-widths are refused.
+send-receive per direction; a rank that is its own neighbour copies without MPI). A strip sent to another rank is one
+MPI message, so it may hold at most `typemax(Cint)` elements; and every rank must own at least `wx` x and `wy` y
+indices (the values of a halo come from the next rank only); larger strips and widths are refused. The plan's buffers
+hold the largest strip of a stage that has a halo and a neighbour (none when no stage has both), and it creates an MPI
+datatype only when it sends to other ranks, so a plan on a serial context needs no MPI.
 
 Creating a plan is collective, as for a `TransferPlan`: every rank creates the same plans, with the same arguments, in
 the same order (each reserves its own MPI tag); the ranks compare a digest of each plan (element type, `dims`, `axes`,
@@ -82,57 +83,71 @@ end
 
 function _halo_plan(context::Context, layout::CartesianLayout, ::Type{T}, dims::Dims{N}, (ax, ay)::NTuple{2,Int},
                     (wx, wy)::NTuple{2,Int}, boundary::Symbol) where {T,N}
-    problem, counts = _halo_problem(context, layout, T, dims, ax, ay, wx, wy, boundary)
+    problem, buffer, messages, neighbours = _halo_problem(context, layout, T, dims, ax, ay, wx, wy, boundary)
     _agree_or_throw(problem, context; what = "HaloExchangePlan")
     me = rank(context)
     lx, ly = local_size(layout, me)
     mine = ntuple(d -> d == ax ? lx : d == ay ? ly : dims[d], N)
     padded = ntuple(d -> d == ax ? lx + 2wx : d == ay ? ly + 2wy : dims[d], N)
     outer = (prod(dims[1:ax-1]; init = 1), prod(dims[ax+1:ay-1]; init = 1), prod(dims[ay+1:end]; init = 1))
-    side(axis, step) = something(neighbour(layout, me, axis, step), -1)
-    neighbours = (side(1, -1), side(1, 1), side(2, -1), side(2, 1))
+    # an MPI datatype only for a plan that sends to other ranks: a serial context has no MPI to create one with
+    datatype = messages ? MPI.Datatype(T) : MPI.DATATYPE_NULL
     grid, periodic = process_grid(layout), layout.periodic
     descriptor = _digest("halo", string(T), sizeof(T), N, dims..., ax, ay, wx, wy, String(boundary),
                          global_size(layout)..., grid..., periodic...)
     tag = _reserve_tags!(context, 1, descriptor)
-    n = any(>=(0), neighbours) ? maximum(counts) : 0                # no neighbour (one rank, open edges): no messages
     return HaloExchangePlan{T,N}(context, layout, dims, mine, padded, (ax, ay), (wx, wy), boundary, outer, neighbours,
-                                 Vector{T}(undef, n), (Vector{T}(undef, n), Vector{T}(undef, n)), MPI.Datatype(T), tag)
+                                 Vector{T}(undef, buffer), (Vector{T}(undef, buffer), Vector{T}(undef, buffer)), datatype,
+                                 tag)
 end
 
-# The first argument this rank refuses (an exception, not thrown) or nothing, and the elements of this rank's x and y
-# strips, computed with checked arithmetic (each strip is one MPI message, whose count MPI takes as a Cint).
+# The first argument this rank refuses (an exception, not thrown) or nothing; the elements of this rank's buffers (the
+# largest strip of a stage that has a halo and a neighbour, itself included); whether it sends to other ranks; and its
+# neighbours left, right, down, up (-1 past an open edge). The sizes are computed with checked arithmetic; a strip sent
+# to another rank is one MPI message, whose count MPI takes as a Cint.
 function _halo_problem(context::Context, layout::CartesianLayout, ::Type{T}, dims::Dims{N}, ax::Int, ay::Int, wx::Int,
                        wy::Int, boundary::Symbol) where {T,N}
-    1 <= ax < ay <= N || return ArgumentError("axes ($ax, $ay) must be two increasing dimensions of $dims"), Int[]
+    refuse(problem) = (problem, 0, false, (-1, -1, -1, -1))
+    1 <= ax < ay <= N || return refuse(ArgumentError("axes ($ax, $ay) must be two increasing dimensions of $dims"))
     (dims[ax], dims[ay]) == global_size(layout) ||
-        return DimensionMismatch("dimensions ($ax, $ay) of $dims are not the layout's $(global_size(layout))"), Int[]
+        return refuse(DimensionMismatch("dimensions ($ax, $ay) of $dims are not the layout's $(global_size(layout))"))
     nranks(layout) == nranks(context) ||
-        return ArgumentError("the layout has $(nranks(layout)) ranks, the context $(nranks(context))"), Int[]
-    boundary in (:replicate, :zero) || return ArgumentError("boundary must be :replicate or :zero"), Int[]
-    isbitstype(T) || return ArgumentError("the element type $T is not a bits type"), Int[]
-    all(>=(0), dims) || return ArgumentError("negative dimension in $dims"), Int[]
-    wx >= 0 && wy >= 0 || return ArgumentError("negative halo width ($wx, $wy)"), Int[]
+        return refuse(ArgumentError("the layout has $(nranks(layout)) ranks, the context $(nranks(context))"))
+    boundary in (:replicate, :zero) || return refuse(ArgumentError("boundary must be :replicate or :zero"))
+    isbitstype(T) || return refuse(ArgumentError("the element type $T is not a bits type"))
+    all(>=(0), dims) || return refuse(ArgumentError("negative dimension in $dims"))
+    wx >= 0 && wy >= 0 || return refuse(ArgumentError("negative halo width ($wx, $wy)"))
     smallest = minimum(local_size(layout, r)[1] for r in 0:nranks(layout)-1),
                minimum(local_size(layout, r)[2] for r in 0:nranks(layout)-1)
-    wx <= smallest[1] && wy <= smallest[2] || return ArgumentError(
+    wx <= smallest[1] && wy <= smallest[2] || return refuse(ArgumentError(
         "halo width ($wx, $wy) exceeds the smallest block ($(smallest[1]), $(smallest[2])): every rank must own at least " *
-        "the width along each axis"), Int[]
-    lx, ly = local_size(layout, rank(context))
-    counts = Int[]
+        "the width along each axis"))
+    me = rank(context)
+    lx, ly = local_size(layout, me)
+    side(axis, step) = something(neighbour(layout, me, axis, step), -1)
+    neighbours = (side(1, -1), side(1, 1), side(2, -1), side(2, 1))
+    counts = (0, 0)
     try
         others = foldl(Base.checked_mul, (dims[d] for d in 1:N if d != ax && d != ay); init = 1)
-        push!(counts, Base.checked_mul(others, Base.checked_mul(wx, ly)),
-              Base.checked_mul(others, Base.checked_mul(Base.checked_add(lx, Base.checked_mul(2, wx)), wy)))
+        counts = (Base.checked_mul(others, Base.checked_mul(wx, ly)),
+                  Base.checked_mul(others, Base.checked_mul(Base.checked_add(lx, Base.checked_mul(2, wx)), wy)))
         foldl(Base.checked_mul, (dims[d] for d in 1:N if d != ax && d != ay);
               init = Base.checked_mul(Base.checked_add(lx, 2wx), Base.checked_add(ly, 2wy)))   # the padded block
     catch exception
         exception isa OverflowError || rethrow()
-        return ArgumentError("the padded block of $dims has more elements than an Int holds"), Int[]
+        return refuse(ArgumentError("the padded block of $dims has more elements than an Int holds"))
     end
-    nranks(context) > 1 && maximum(counts) > typemax(Cint) && return ArgumentError(
-        "a halo strip of $(maximum(counts)) elements exceeds the $(typemax(Cint)) an MPI message holds"), Int[]
-    return nothing, counts
+    buffer, messages = 0, false
+    for (stage, width) in enumerate((wx, wy))
+        pair = neighbours[2stage-1:2stage]
+        width > 0 && any(>=(0), pair) || continue                   # nothing to send in this stage
+        buffer = max(buffer, counts[stage])
+        any(q -> q >= 0 && q != me, pair) || continue               # only copies to itself
+        messages = true
+        counts[stage] > typemax(Cint) && return refuse(ArgumentError(
+            "a halo strip of $(counts[stage]) elements exceeds the $(typemax(Cint)) an MPI message holds"))
+    end
+    return nothing, buffer, messages, neighbours
 end
 
 local_dims(plan::HaloExchangePlan) = plan.local_dims
@@ -268,7 +283,7 @@ function _shift!(plan::HaloExchangePlan, array, X, Y, sxs, sys, dest::Int, rxs, 
         copyto!(received, 1, plan.send, 1, count)
     elseif dest >= 0 || source >= 0
         comm = _comm(plan.context)
-        null = MPI.API.MPI_PROC_NULL[]
+        null = Int(MPI.API.MPI_PROC_NULL[])                         # an Int, as dest and source: no boxing
         GC.@preserve plan begin
             MPI.API.MPI_Sendrecv(pointer(plan.send), dest >= 0 ? count : 0, plan.datatype, dest >= 0 ? dest : null,
                                  plan.tag, pointer(received), source >= 0 ? count : 0, plan.datatype,

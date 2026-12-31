@@ -134,5 +134,16 @@ check(p == padded_reference(g, halo, r), "a plan created after the refused ones"
 # strips beyond an MPI message's Cint count are refused on more than one rank (on one, without neighbours, the plan
 # needs no buffers)
 check(refused(() -> HaloExchangePlan(context, layout, Float64, (2^31, 9, 8)), ArgumentError) == (n > 1), "a strip beyond Cint")
+# a halo along an axis without neighbours (y of an (n, 1) grid, open) and no halo along the one with neighbours: no
+# stage sends, so no buffers, no datatype and no Cint limit, however large the strips; the exchange only replicates
+let open_y = CartesianLayout(context, (2n, 8); grid = (n, 1))
+    big = HaloExchangePlan(context, open_y, Float64, (2^31, 2n, 8); width = (0, 2))
+    check(isempty(big.send) && all(isempty, big.receive), "buffers for stages that send nothing")
+    small = HaloExchangePlan(context, open_y, Float64, (3, 2n, 8); width = (0, 2))
+    check(isempty(small.send) && small.datatype == DistributedBridge.MPI.DATATYPE_NULL, "a datatype without messages")
+    v = rand(local_dims(small)...); p = zeros(padded_dims(small))
+    exchange_halos!(p, v, small)
+    check(p[:, :, 3:10] == v && p[:, :, 1] == v[:, :, 1] && p[:, :, 12] == v[:, :, 8], "a halo without neighbours")
+end
 finalize_parallel!(context)
 r == 0 && (println("HALOS_OK ranks=$n cases=$cases"); flush(stdout))
