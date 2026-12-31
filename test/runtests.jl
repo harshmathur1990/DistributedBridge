@@ -102,6 +102,48 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         @test process_grid(CartesianLayout(serial_context(), (4, 4))) == (1, 1)
     end
 
+    @testset "TransferPlan on a serial context" begin
+        context = serial_context()
+        for (dims, axes) in (((3, 7, 5), (2, 3)), ((7, 5), (1, 2)), ((2, 9, 6, 4), (2, 3)), ((4, 6, 3, 5), (2, 4)))
+            plan = TransferPlan(context, CartesianLayout(context, (dims[axes[1]], dims[axes[2]])), Float64, dims; axes = axes)
+            @test local_dims(plan) == dims && local_dims(plan, 0) == dims && buffer_length(plan) == 0
+            g = rand(dims...); x = zeros(dims)
+            @test scatter!(x, g, plan) === x && x == g
+            y = rand(dims...); h = zeros(dims)
+            @test gather!(h, y, plan) === h && h == y
+            @test scatter!(x, g, plan) == g && (@allocated scatter!(x, g, plan)) == 0
+        end
+        layout = CartesianLayout(context, (5, 4))
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (3, 5, 4); axes = (3, 2))
+        @test_throws DimensionMismatch TransferPlan(context, layout, Float64, (3, 4, 5))
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (3, 5, 4); schedule = :fast)
+        @test_throws ArgumentError TransferPlan(context, CartesianLayout(2, (5, 4)), Float64, (3, 5, 4))
+        plan = TransferPlan(context, layout, Float64, (3, 5, 4))
+        @test_throws DimensionMismatch scatter!(zeros(3, 4, 5), rand(3, 5, 4), plan)
+        @test_throws DimensionMismatch scatter!(zeros(3, 5, 4), rand(3, 4, 5), plan)
+        @test_throws ArgumentError scatter!(zeros(3, 5, 4), rand(Float32, 3, 5, 4), plan)
+        @test_throws ArgumentError scatter!(zeros(Float32, 3, 5, 4), rand(3, 5, 4), plan)
+        @test_throws ArgumentError gather!(rand(3, 5, 4), zeros(Float32, 3, 5, 4), plan)
+        # arguments of the wrong type are refused by the constructor itself (ArgumentError), not by dispatch
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (3, 5, 4); buffer = zeros(Float32, 60))
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, [3, 5, 4])
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (3, 5, 4); axes = (2.0, 3.0))
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (3, 5, 4); schedule = "batched")
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (3, 5, 4); threads = 1)
+        @test_throws ArgumentError TransferPlan(context, (5, 4), Float64, (3, 5, 4))
+        @test local_dims(TransferPlan(context, layout, Float64, (Int32(3), 5, 4); axes = (Int32(2), 3))) == (3, 5, 4)
+        # an array beyond an Int is refused; on one rank there are no messages, so no Cint limit
+        @test_throws ArgumentError TransferPlan(context, layout, Float64, (2^60, 5, 4))
+        @test local_dims(TransferPlan(context, layout, Float64, (2^31, 5, 4))) == (2^31, 5, 4)
+        # the digest the ranks compare: deterministic and order-sensitive
+        @test DistributedBridge._digest("Float64", 3, 5) == DistributedBridge._digest("Float64", 3, 5)
+        @test DistributedBridge._digest(12, 3) != DistributedBridge._digest(1, 23)
+        @test DistributedBridge._digest(6, 12) != DistributedBridge._digest(12, 6)
+        # each plan reserves its own tag
+        a = TransferPlan(context, layout, Float64, (3, 5, 4)); b = TransferPlan(context, layout, Float64, (3, 5, 4))
+        @test b.tag == a.tag + 1
+    end
+
     @testset "MPI test harness" begin
         include("mpi/harness.jl")
         # a command that ends, one that fails and one that never ends; the last must be killed and reported
