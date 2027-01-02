@@ -5,6 +5,9 @@ and Python packages are released together with the same version number.
 
 ## Unreleased
 
+- Documentation: the published pages describe the library on its own terms, without reference to the application it
+  was extracted from; the design notes (the extraction audit and the roadmap) stay in `docs/design/` but are no longer
+  part of the site.
 - Julia: plans for data outside a Cartesian layout, with the same collective creation, digests, refusals and one MPI tag
   per plan as the other plans, and no allocation per execution:
   - `IrregularExchangePlan`: a sparse all-to-all of per-rank counts through the plan's send and receive buffers
@@ -46,7 +49,7 @@ and Python packages are released together with the same version number.
 - Julia: `Context` (`initialize_parallel` on `COMM_WORLD` or a given communicator, which it duplicates and frees; MPI
   finalized only by the context that initialized it; `serial_context`; `with_rank_failure_abort`), the collectives
   `barrier`, `broadcast_object`, `broadcast_buffer!`, `global_sum/max/min(!)`, `any_rank`, `all_ranks`,
-  `gather_object`, and `CartesianLayout` (FFNOML's near-square grid, x slabs or a given grid, uneven splits, owner and
+  `gather_object`, and `CartesianLayout` (a near-square grid, x slabs or a given grid, uneven splits, owner and
   index maps, neighbours at open and periodic edges). MPI is finalized when the last open context closes, if a context
   initialized it (`finalize_mpi!` completes it when the last context closed off the initializing thread); a context is
   created, used and finalized only on its own thread (below thread level serialized, the one that initialized MPI); a

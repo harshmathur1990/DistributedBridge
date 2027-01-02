@@ -3,8 +3,7 @@
 
 Distributed array communication for Julia applications, and the Julia side of the coupling to Python workers.
 
-The package is being extracted from FFNOML; see `docs/design/phase0-audit.md` for the planned API. Available: the
-communication [`Context`](@ref), collectives on it, [`CartesianLayout`](@ref) decompositions, and
+Available: the communication [`Context`](@ref), collectives on it, [`CartesianLayout`](@ref) decompositions, and
 [`TransferPlan`](@ref) scatter and gather between the root and the ranks, [`HaloExchangePlan`](@ref) halo exchanges
 with their adjoints, [`IrregularExchangePlan`](@ref) exchanges between any pairs of ranks, and pieces held by ranges of
 ranks: [`PieceTransferPlan`](@ref) between the root and their owners, [`SegmentReducePlan`](@ref) summed in rank

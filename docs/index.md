@@ -6,11 +6,11 @@ Python, including domain decomposition, distributed data exchange, persistent co
 redistribution.
 
 !!! warning "Status"
-    No release yet. The library is being extracted from FFNOML, where these operations run in production. The
-    communication operations are added one at a time, each with its tests and documentation. Available now: the Julia
+    No release yet. The communication operations are added one at a time, each with its tests and documentation.
+    Available now: the Julia
     [context, collectives and Cartesian layouts](julia-context.md), [scatter and gather plans](julia-transfers.md), [halo exchange plans](julia-halos.md),
     [irregular exchanges and pieces](julia-irregular.md) and the Python
-    [slab scatter and gather](python-slabs.md). Everything else in the design documents is planned, not available.
+    [slab scatter and gather](python-slabs.md).
 
 ## Why a separate library
 
@@ -46,4 +46,3 @@ MPI or PyTorch application calls directly.
 - [Installation](installation.md)
 - [Testing and validation](testing.md)
 - [Development](development.md)
-- [Design: architectural audit](design/phase0-audit.md) and [roadmap](design/roadmap.md)

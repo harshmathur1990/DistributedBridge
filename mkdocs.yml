@@ -6,6 +6,7 @@ edit_uri: blob/main/docs/
 docs_dir: docs
 exclude_docs: |
   requirements.txt
+  design/
 
 theme:
   name: material
@@ -38,14 +39,6 @@ nav:
       - Slab scatter and gather: python-slabs.md
   - Testing and validation: testing.md
   - Development: development.md
-  - Design:
-      - Architectural audit and API proposal: design/phase0-audit.md
-      - "Roadmap: Julia first, C second": design/roadmap.md
-      - Audit inventories:
-          - Julia MPI layer: design/phase0/A_julia_mpi.md
-          - Julia–Python transport: design/phase0/B_transport.md
-          - Python distributed code: design/phase0/C_python.md
-          - Launch and test infrastructure: design/phase0/D_infrastructure.md
 
 plugins:
   - search

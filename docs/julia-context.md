@@ -37,7 +37,7 @@ can belong to another thread; when such a context is the last to close, it close
 pending. `finalize_mpi!()` on the initializing thread completes it; otherwise MPI.jl finalizes MPI when the process ends
 normally. At these thread levels the application serializes the creation and finalization of contexts across threads
 (one at a time): a context created on one thread while another closes the last open context can find MPI already
-finalized. An application that creates and finalizes its contexts on one thread, as FFNOML does, is not affected.
+finalized. An application that creates and finalizes its contexts on one thread is not affected.
 
 **Root.** `root` is the rank that sends and receives the data of root-based operations (object broadcast and gather
 here; scatter and gather plans later). It is a property of the data movement only: which rank talks to an external

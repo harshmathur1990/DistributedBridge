@@ -60,8 +60,8 @@ is neither sent nor received. The plan checks that order before any message: a p
 aborts the job, because pieces of equal length share the plan's tag and would otherwise arrive in each other's place.
 `send_pieces!` sends a whole round, so the root calls it only between rounds of `send_piece!`. Its buffers come in a
 `Vector{Vector{T}}`, which holds them alive until the sends complete, and every buffer it will read is checked (assigned,
-long enough) before the first message. The plan's buffer holds the largest piece this rank receives. `buffer` lends a `Vector{T}` that several plans can share, so that one piece-sized
-buffer serves them all, as FFNOML's spherical views had one.
+long enough) before the first message. The plan's buffer holds the largest piece this rank receives. `buffer` lends a
+`Vector{T}` that several plans can share, so that one piece-sized buffer serves them all.
 
 ## Ordered segment reduction
 
