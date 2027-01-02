@@ -279,6 +279,14 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
                                                    port_file = tempname())
     end
 
+    @testset "root_execute on a serial context" begin
+        # no other rank: the function runs, its result and its exception pass through, no event is reported
+        seen = Symbol[]
+        @test root_execute(() -> 5, serial_context(); events = (kind, name; data...) -> push!(seen, kind)) == 5
+        @test isempty(seen)
+        @test_throws ErrorException root_execute(() -> error("failed"), serial_context())
+    end
+
     @testset "MPI test harness" begin
         include("mpi/harness.jl")
         # a command that ends, one that fails and one that never ends; the last must be killed and reported

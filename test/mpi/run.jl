@@ -21,7 +21,9 @@ mpiexec = MPI.mpiexec()
 # (halos_invalid: a wrong-sized padded block on the last rank aborts the job, forward and adjoint); irregular, irregular
 # exchanges, piece transfers and segment reductions with the root at rank 0 and at the last rank (pieces_invalid: a
 # gathered piece too short, a segment step out of order, or pieces received out of order, repeated or skipped, on the
-# last rank, or a batched scatter without every buffer on the root, aborts the job). Every worker gets the
+# last rank, or a batched scatter without every buffer on the root, aborts the job); root_execute, the root's work with
+# the other ranks waiting outside MPI, its failures, timeouts and the agreement after the root's status
+# (root_execute_abort: a failure once every peer acknowledged aborts the job, in four ways). Every worker gets the
 # requested rank count as its first argument and runs with 2 Julia threads.
 cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
          ("stall.jl", 2, :timeout, "STALL_REACHED", 60, String[], nothing),
@@ -50,7 +52,11 @@ cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) 
          [("irregular.jl", r, :ok, "IRREGULAR_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
          [("pieces_invalid.jl", 3, :failed, "PIECE_PLAN_FAILURE rank=2 of 3", 120, [o], "INVALID_NOT_ABORTED")
           for o in ("piece", "order", "reorder", "repeat", "skip")]...,
-         ("pieces_invalid.jl", 3, :failed, "PIECE_PLAN_FAILURE rank=0 of 3", 120, ["missing"], "INVALID_NOT_ABORTED")]
+         ("pieces_invalid.jl", 3, :failed, "PIECE_PLAN_FAILURE rank=0 of 3", 120, ["missing"], "INVALID_NOT_ABORTED"),
+         [("root_execute.jl", r, :ok, "ROOT_EXECUTE_OK ranks=$r root=$(r - 1)", timeout, String[], nothing) for r in (1, 2, 4)]...,
+         [("root_execute_abort.jl", 4, :failed, marker, 120, [m], "ROOT_EXECUTE_NOT_ABORTED")
+          for (m, marker) in (("proceed-first", "ROOT_EXECUTE_FAILURE rank=0 of 4"), ("ack-then-close", "ROOT_EXECUTE_FAILURE rank="),
+                              ("ack-then-raise", "ROOT_EXECUTE_FAILURE rank=1 of 4"), ("decision-stall", "ROOT_EXECUTE_FAILURE rank="))]...]
 
 failed = 0
 for (worker, ranks, expected, marker, limit, extra, forbidden) in cases

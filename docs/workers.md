@@ -113,6 +113,27 @@ and never throws. A worker whose client closes the connection between requests s
 `worker_memory(worker)` returns every rank's memory (on a GPU rank: peak allocated since the last call, reserved, the
 device's total; on a CPU rank: the process's peak and resident memory and the node's).
 
+## The root's work, the other ranks waiting
+
+A worker is usually driven by the Julia root alone, while the other Julia ranks have nothing to do until the result is
+scattered back. `root_execute(f, context)` runs `f()` on the root and makes every other rank wait for its verdict
+outside MPI, in a read on a TCP connection made for the call: no rank spins in an MPI collective while the root works,
+which matters when the worker runs on the same nodes and needs those cores. When `f` throws, every rank throws with the
+root's error.
+
+```julia
+result = root_execute(context; connect_timeout = 30) do      # collective
+    execute!((mixed = mixed,), worker, :mix, (field = field,))   # on the root only
+end
+# every rank continues here; the root has the result, the others nothing
+```
+
+After `f` returns, the root sends each rank its status and waits for every acknowledgement before it lets them into the
+final barrier; if a rank gave up waiting (`status_timeout`) or an acknowledgement is missing, the root cancels the call
+on every rank instead and all of them throw, so that no rank is left in the barrier. A failure that leaves it unknown
+whether a rank is in the barrier already aborts the job (with `label`). `events(kind, name; data...)`, if given, is told
+each step, for an application's diagnostics.
+
 ## A worker of several ranks
 
 Under `torchrun` (or any launcher that sets the PyTorch environment), the worker starts its process group and passes
