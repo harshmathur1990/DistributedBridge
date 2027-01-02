@@ -21,7 +21,8 @@ the communication, and the breakage often shows only on many nodes.
 
 DistributedBridge holds the communication part, with its own tests. An application describes its arrays (element
 type, size, decomposition) and what it wants done with them; the library chooses message order, tags and buffers,
-packs and unpacks, and reports failures.
+packs and unpacks, and reports failures. [How the pieces fit](overview.md) follows one example application, an ocean
+model fitted to acoustic measurements, through every operation the library provides.
 
 ## Design goals
 
@@ -43,6 +44,7 @@ MPI or PyTorch application calls directly.
 
 ## Where to go next
 
+- [How the pieces fit: an example application](overview.md)
 - [Installation](installation.md)
 - [Testing and validation](testing.md)
 - [Development](development.md)

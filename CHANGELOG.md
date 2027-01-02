@@ -7,7 +7,8 @@ and Python packages are released together with the same version number.
 
 - Documentation: the published pages describe the library on its own terms, without reference to the application it
   was extracted from; the design notes (the extraction audit and the roadmap) stay in `docs/design/` but are no longer
-  part of the site.
+  part of the site. A new page, "How the pieces fit", follows one example application (an ocean model fitted to
+  acoustic tomography, with a neural network on GPUs) through every available operation.
 - Julia: plans for data outside a Cartesian layout, with the same collective creation, digests, refusals and one MPI tag
   per plan as the other plans, and no allocation per execution:
   - `IrregularExchangePlan`: a sparse all-to-all of per-rank counts through the plan's send and receive buffers

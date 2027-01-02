@@ -29,6 +29,7 @@ theme:
 
 nav:
   - Introduction: index.md
+  - "How the pieces fit: an example": overview.md
   - Installation: installation.md
   - Julia:
       - Context, collectives and layouts: julia-context.md
