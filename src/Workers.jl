@@ -278,6 +278,18 @@ function connect_worker(host::AbstractString, port::Integer; token::AbstractStri
     error("timed out after $timeout s connecting to the worker at $host:$port: $last_problem")
 end
 
+# Closes a connection at once. `close` waits for a write still pending on the socket, which a peer that stopped reading
+# never completes: shutdown(2) on its descriptor first makes that write fail.
+function _sever(socket)
+    isopen(socket) || return nothing
+    try
+        ccall(:shutdown, Cint, (Cint, Cint), reinterpret(Cint, Base._fd(socket)), 2)
+    catch               # no descriptor (not connected yet): close alone ends it
+    end
+    close(socket)
+    return nothing
+end
+
 """A wait on a worker's socket that took longer than its deadline (the socket has been closed)."""
 struct _Timeout <: Exception
     what::String
@@ -288,9 +300,9 @@ Base.showerror(io::IO, e::_Timeout) = print(io, e.what, ": no answer within ", r
 # f(), with `socket` closed once `seconds` have passed: a read, write or connection blocked on it then fails, and that
 # failure is reported as a _Timeout
 function _within(f, socket, seconds::Real, what::AbstractString)
-    seconds > 0 || (isopen(socket) && close(socket); throw(_Timeout(what, 0.0)))
+    seconds > 0 || (_sever(socket); throw(_Timeout(what, 0.0)))
     fired = Ref(false)
-    timer = Timer(_ -> (fired[] = true; close(socket)), seconds)
+    timer = Timer(_ -> (fired[] = true; _sever(socket)), seconds)
     try
         return f()
     catch exception
@@ -399,7 +411,7 @@ function execute!(outputs::NamedTuple, w::WorkerClient, operation::Symbol, input
         full = inputs_name === nothing ? metadata : merge(metadata, (inputs = String(inputs_name),))
         w.next_id += 1
         fired = Ref(false)
-        timer = timeout === nothing ? nothing : Timer(_ -> (fired[] = true; close(w.socket)), timeout)
+        timer = timeout === nothing ? nothing : Timer(_ -> (fired[] = true; _sever(w.socket)), timeout)
         received, problem = try
             _put_head(w.head, _REQUEST, reuse_inputs ? _REUSE_INPUTS : 0x00, w.next_id, String(operation), full,
                       ((a.name, a.eltype, size(x)) for (a, x) in sent))
@@ -475,7 +487,7 @@ function _receive!(outputs::NamedTuple, w::WorkerClient, op::WorkerOperation, na
     return NamedTuple{keys(outputs)}(map(k -> k in got, keys(outputs))), problem
 end
 
-_fail!(w::WorkerClient) = (w.open = false; isopen(w.socket) && close(w.socket); nothing)
+_fail!(w::WorkerClient) = (w.open = false; _sever(w.socket); nothing)
 
 """
     worker_memory(worker) -> Vector of NamedTuples
@@ -526,7 +538,7 @@ function Base.close(w::WorkerClient; timeout::Real = 60)
         # another task's request holds the client: cancel it, which makes it fail at once and release the lock
         push!(problems, "a request was still running after $timeout s and was cancelled")
         w.open = false
-        isopen(w.socket) && close(w.socket)
+        _sever(w.socket)                # also when that request is blocked writing to a worker that stopped reading
         lock(w.lock)
     end
     try

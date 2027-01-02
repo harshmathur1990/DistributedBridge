@@ -162,7 +162,9 @@ Server(token, operations, TorchRanks(device)).serve(listener)
 ```
 
 A request the worker refuses (a shape its network cannot take) comes back as an error and the worker keeps serving; a
-failure on a GPU stops the worker and the Julia root reports it instead of waiting.
+failure on a GPU stops the worker and the Julia root reports it instead of waiting. The other Julia ranks wait for the
+root's request inside `root_execute`, outside MPI, so that they do not take cores from the worker, and all of them
+learn whether it succeeded.
 
 ## 8. Decisions every rank must agree on
 
@@ -191,6 +193,7 @@ end
 | add contributions from several ranks reproducibly | `SegmentReducePlan` | [Irregular exchanges and pieces](julia-irregular.md) |
 | spread a field over GPU processes and back | `scatter_slabs`, `gather_slabs` | [Slab scatter and gather](python-slabs.md) |
 | run Python operations from the Julia job | `launch_worker`, `execute!`; `Server`, `Operation` | [Julia client and Python worker](workers.md) |
+| run work on the root while the other ranks wait, all learning the outcome | `root_execute` | [Julia client and Python worker](workers.md) |
 
 ## What the plans have in common
 

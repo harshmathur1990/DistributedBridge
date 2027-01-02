@@ -10,7 +10,8 @@ redistribution.
     Available now: the Julia
     [context, collectives and Cartesian layouts](julia-context.md), [scatter and gather plans](julia-transfers.md), [halo exchange plans](julia-halos.md),
     [irregular exchanges and pieces](julia-irregular.md), the Python
-    [slab scatter and gather](python-slabs.md), and the [Julia client and Python worker](workers.md).
+    [slab scatter and gather](python-slabs.md), and the [Julia client and Python worker](workers.md), with the root's
+    work while the other ranks wait (`root_execute`).
 
 ## Why a separate library
 

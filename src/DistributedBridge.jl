@@ -7,11 +7,13 @@ Available: the communication [`Context`](@ref), collectives on it, [`CartesianLa
 [`TransferPlan`](@ref) scatter and gather between the root and the ranks, [`HaloExchangePlan`](@ref) halo exchanges
 with their adjoints, [`IrregularExchangePlan`](@ref) exchanges between any pairs of ranks, and pieces held by ranges of
 ranks: [`PieceTransferPlan`](@ref) between the root and their owners, [`SegmentReducePlan`](@ref) summed in rank
-order; and the client of a Python worker ([`launch_worker`](@ref), [`execute!`](@ref)).
+order; the client of a Python worker ([`launch_worker`](@ref), [`execute!`](@ref)); and work on the root alone while
+the other ranks wait for its verdict outside MPI ([`root_execute`](@ref)).
 """
 module DistributedBridge
 
 import MPI
+import Serialization
 import Sockets
 
 export Context, initialize_parallel, serial_context, finalize_parallel!, finalize_mpi!, isparallel, rank, nranks, root,
@@ -27,6 +29,7 @@ export PieceTransferPlan, local_pieces, send_pieces!, send_piece!, receive_piece
 export SegmentReducePlan, reduce_segments, segment_accumulator!, ordered_segment_reduce!
 export WorkerClient, WorkerError, WorkerArray, WorkerOperation, connect_worker, launch_worker, execute!, worker_memory,
     worker_ranks, worker_operations
+export root_execute
 
 include("Runtime.jl")
 include("Collectives.jl")
@@ -36,5 +39,6 @@ include("HaloExchange.jl")
 include("IrregularExchange.jl")
 include("Pieces.jl")
 include("Workers.jl")
+include("RootExecute.jl")
 
 end

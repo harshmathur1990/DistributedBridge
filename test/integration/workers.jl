@@ -170,6 +170,16 @@ Base.getindex(z::ZeroBased{T,N}, i::Vararg{Int,N}) where {T,N} = z.a[(i .+ 1)...
         problems = close(w; timeout = 5)
         @test fetch(running) == NamedTuple() && any(p -> occursin("shutdown", p), problems)
         @test time() - started < 7.5 && !process_running(w.process)
+        # a close while another task's request is blocked writing a large input the worker never reads: cancelled at
+        # close's deadline (the connection is severed: a plain close would wait for the write)
+        w = launch_worker(`$python $hang shutdown`; host = "127.0.0.1", directory, name = "hang", timeout = 30,
+                          environment)
+        running = @async try execute!(NamedTuple(), w, :sink, (x = zeros(1 << 24),)); nothing catch err; err end
+        sleep(1)
+        started = time()
+        problems = close(w; timeout = 1)
+        @test any(p -> occursin("cancelled", p), problems) && time() - started < 15 && !process_running(w.process)
+        @test fetch(running) !== nothing
     end
 
     # a token the worker rejects: the launch fails with the worker's message, and the worker is stopped
