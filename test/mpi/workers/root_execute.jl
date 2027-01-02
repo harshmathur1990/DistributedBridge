@@ -3,7 +3,9 @@
 # after the root's status: the peers' status timeout (every rank throws, none is left in a collective, the next call
 # works), a timeout on rank 1 only (the root's write to it may succeed: it must not let the others into the final
 # barrier, and every rank throws), and an acknowledgement that arrives after the root's deadline (the root cancels the
-# call on every peer). ARGS[1]: the rank count.
+# call on every peer); failures while the connections are made (a peer withholding its rank, failing as it connects or
+# announcing another rank, the root unable to listen, a timeout refused on one rank), each failing the call on every
+# rank; and an events callback that throws on one rank, which only warns. ARGS[1]: the rank count.
 using DistributedBridge
 
 function exercise(context)
@@ -54,6 +56,46 @@ function exercise(context)
                    r"the root cancelled the call"
         check(occursin(expected, message), "a late acknowledgement: $(repr(message))")
         check(root_execute(() -> 10, context) == (isroot(context) ? 10 : nothing), "a call after a late acknowledgement")
+
+        # failures while the connections are made: every rank throws together (none left in a collective), each with
+        # its connections closed, and the next call works. `on` redefines one of the library's steps on one rank.
+        function failing(setup, on; kwargs...)
+            r == on && setup()
+            message = try Base.invokelatest(root_execute, () -> :done, context; connect_timeout = 2, kwargs...); ""
+            catch e; sprint(showerror, e) end
+            r == on && @eval DistributedBridge begin          # the library's definitions again
+                _listen() = Sockets.listen(Sockets.ip"0.0.0.0", 0)
+                _send_rank(control, r) = (write(control, Int32(r)); flush(control); nothing)
+            end
+            check(!isempty(message), "a setup failure that did not throw")
+            check(Base.invokelatest(root_execute, () -> 11, context) == (isroot(context) ? 11 : nothing),
+                  "a call after a setup failure")
+            return message
+        end
+        # a peer that connects and never announces its rank (until long after the deadline): the root's deadline covers
+        # the read too
+        message = failing(() -> @eval(DistributedBridge, _send_rank(control, r) = (sleep(5); write(control, Int32(r));
+                                                                               flush(control); nothing)), quitter)
+        isroot(context) && check(occursin("timed out after 2 s accepting", message), "a withheld rank: $message")
+        # a peer failing as it connects
+        message = failing(() -> @eval(DistributedBridge, _send_rank(control, r) = error("injected connection failure")),
+                          quitter)
+        r == quitter && check(occursin("injected connection failure", message), "a peer's setup failure: $message")
+        # a peer announcing a rank that is not one of the others
+        message = failing(() -> @eval(DistributedBridge, _send_rank(control, r) = (write(control, Int32(99));
+                                                                               flush(control); nothing)), quitter)
+        isroot(context) && check(occursin("announced rank 99", message), "an invalid rank: $message")
+        # the root cannot listen
+        message = failing(() -> @eval(DistributedBridge, _listen() = error("no port here")), root)
+        isroot(context) && check(occursin("no port here", message), "a listener failure: $message")
+        # a timeout refused on one rank only
+        message = failing(() -> nothing, quitter; status_timeout = r == quitter ? -1 : 0)
+        r == quitter && check(occursin("zero (no limit) or positive", message), "an invalid timeout: $message")
+
+        # an events callback that throws on one rank, at every step (after PROCEED too): a warning, the call succeeds
+        broken(kind, name; data...) = r == quitter && error("the diagnostics broke at $name")
+        check(root_execute(() -> 12, context; events = broken) == (isroot(context) ? 12 : nothing),
+              "a call whose events callback throws")
     end
     check(throws_everywhere(() -> root_execute(() -> 1, context; connect_timeout = -1)), "a negative timeout")
     r == 0 && (println("ROOT_EXECUTE_OK ranks=$n root=$root"); flush(stdout))

@@ -8,10 +8,14 @@ and Python packages are released together with the same version number.
 - Julia: `root_execute(f, context)` runs `f()` on the root while every other rank waits for its verdict in a read on a
   TCP connection made for the call, not in an MPI collective; every rank throws when `f` throws. After the status, an
   agreement (acknowledge, then proceed or cancel) makes every rank enter the final barrier or none; a failure that
-  leaves it unknown aborts the job. Connect and status timeouts, the control host, the abort label and an `events`
-  callback for diagnostics are keywords. Tested on 1, 2 and 4 ranks with the root at rank 0 and at the last rank
-  (timeouts, a timeout on one rank, a late acknowledgement, the root's failure) and, on 4 ranks, the four failures
-  that abort the job.
+  leaves it unknown aborts the job. Before the root's work, the ranks agree on the arguments, on the root's listening
+  socket and on every connection (the connect timeout covers accepting, reading a peer's rank, and later the status
+  writes with the acknowledgements), so that a setup failure on any rank fails the call everywhere. Connect and status
+  timeouts, the control host, the abort label and an `events` callback for diagnostics (whose exceptions only warn)
+  are keywords. Tested on 1, 2 and 4 ranks with the root at rank 0 and at the last rank
+  (timeouts, a timeout on one rank, a late acknowledgement, the root's failure, setup failures: a peer withholding its
+  rank, failing as it connects or announcing another rank, the root unable to listen, a timeout refused on one rank; an
+  events callback that throws) and, on 4 ranks, the four failures that abort the job.
 - Julia client and Python worker: a worker registers operations by name (`Operation`, `ArraySpec` with dtype, number
   of dimensions, the axis its ranks split along, reusable inputs, optional outputs) and serves them over one socket
   (`Server`); the Julia client starts it (`launch_worker`, a fresh token and a port file: no port found free first) or

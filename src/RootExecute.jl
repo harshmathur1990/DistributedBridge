@@ -10,6 +10,9 @@ const _STATUS_CANCEL = 0x03
 # (functions of their own, so that the MPI tests can make one of them fail)
 _acknowledge_status(control) = (write(control, _STATUS_ACK); flush(control); nothing)
 _let_peer_proceed(socket) = (write(socket, _STATUS_PROCEED); flush(socket); nothing)
+_listen() = Sockets.listen(Sockets.ip"0.0.0.0", 0)
+_send_rank(control, r) = (write(control, Int32(r)); flush(control); nothing)
+_receive_rank(socket) = Int(read(socket, Int32))
 
 """How long a peer waits for the root's PROCEED or CANCEL after acknowledging its status [s; 0: no limit]. The root sends
 one as soon as every acknowledgement has arrived or its wait for them (`connect_timeout`) has ended; with no connect
@@ -49,7 +52,76 @@ function _peer_step_error(f, peers, seconds)
     end
 end
 
-_note(events, kind, name; data...) = (events === nothing || events(kind, name; data...); nothing)
+# tells the application's events callback; a callback that throws must not end the call on one rank alone (the others
+# would wait for it in a collective), so its failure is a warning
+function _note(events, kind, name; data...)
+    events === nothing && return nothing
+    try
+        events(kind, name; data...)
+    catch exception
+        @warn "root_execute: the events callback failed at $kind $name; the call goes on" exception =
+            (exception, catch_backtrace()) maxlog = 10
+    end
+    return nothing
+end
+
+# The root's side of the connections: one from every other rank, each announcing its rank, into `peers`. The connect
+# timeout bounds the whole of it: accepting, and reading a connection's rank (a peer that connects and stalls has its
+# connection closed at the deadline). Throws on a timeout, a rank that is not one of the others, or a duplicate.
+function _accept_peers!(peers, server, context::Context, connect_timeout, events)
+    expected = nranks(context) - 1
+    ranks = Set{Int}(); pending = Ref{Any}(nothing); guard = ReentrantLock(); timed_out = Ref(false)
+    timer = connect_timeout > 0 ? Timer(connect_timeout) do _
+        lock(guard) do
+            timed_out[] = true
+            isopen(server) && close(server)
+            socket = pending[]; socket === nothing || (isopen(socket) && close(socket))
+        end
+    end : nothing
+    try
+        for _ in 1:expected
+            socket = Sockets.accept(server)
+            lock(guard) do
+                pending[] = socket
+                timed_out[] && close(socket)          # the deadline passed as it was accepted
+            end
+            peer = _receive_rank(socket)
+            lock(() -> (pending[] = nothing), guard)
+            if !(0 <= peer < nranks(context)) || peer == root(context)
+                close(socket)
+                error("a control connection announced rank $peer, which is not one of the context's other ranks")
+            end
+            peer in ranks && (close(socket); error("duplicate control connection from rank $peer"))
+            push!(ranks, peer); push!(peers, socket)
+            _note(events, :event, "control_peer_connected"; peer_rank = peer, connected = length(ranks), expected)
+        end
+    catch exception
+        socket = pending[]; socket === nothing || (isopen(socket) && close(socket))
+        timed_out[] && error("timed out after $connect_timeout s accepting the control connections; " *
+                             "connected=$(length(ranks))/$expected")
+        rethrow()
+    finally
+        timer === nothing || close(timer)
+        isopen(server) && close(server)
+    end
+    return peers
+end
+
+# A peer's connection to the root, retried until the connect timeout (0: no limit)
+function _connect_root(endpoint, connect_timeout)
+    deadline = connect_timeout > 0 ? time() + connect_timeout : Inf
+    attempts = 0
+    while true
+        attempts += 1
+        try
+            return Sockets.connect(endpoint[1], endpoint[2]), attempts
+        catch exception
+            time() >= deadline && error("timed out after $connect_timeout s connecting to the root's control at " *
+                                        "$(endpoint[1]):$(endpoint[2]); attempts=$attempts")
+            sleep(0.05)
+        end
+    end
+end
 
 """
     root_execute(f, context; connect_timeout = 30, status_timeout = 0, host = nothing, label = "ROOT_EXECUTE_FAILURE",
@@ -60,8 +132,10 @@ TCP connection to the root, made for the call, so that no rank spins in an MPI c
 worker the root drives may need those cores). When `f` throws, every rank throws, with the root's error. Collective:
 every rank calls it, in the same order as its other collectives. On a serial context it only calls `f()`.
 
-The steps: the root listens on a free port, announces it (`host`, default the root's IP address) with an object
-broadcast, and every other rank connects within `connect_timeout` seconds (0: no limit); a barrier; the root runs `f`;
+The steps: the ranks agree that the arguments are valid and that the root listens on a free port; the root announces
+the port (`host`, default the root's IP address) with an object broadcast; every other rank connects within
+`connect_timeout` seconds (0: no limit) and announces its rank, and the ranks agree that every connection is made
+(otherwise every rank throws, its connections closed, none left in a collective); the root runs `f`;
 it sends each peer its status, which the peer acknowledges (within `status_timeout` seconds of starting to wait; 0: no
 limit); once every acknowledgement is in, the root lets each peer proceed; a final barrier. If a peer gives up waiting,
 or an acknowledgement is missing, the root cancels the call on every peer instead and every rank throws, without
@@ -70,21 +144,40 @@ final barrier already (the root's PROCEED written but failing, a peer losing the
 or CANCEL within twice the connect timeout) aborts the job, with `label` (see [`abort_on_rank_failure`](@ref)).
 
 `events(kind, name; data...)`, if given, is told the steps as they happen, for diagnostics: `kind` is `:phase` (the
-step the call is in), `:checkpoint` (a step reached) or `:event`; it must not communicate. Each call makes its own
-listening socket, one connection per peer, a broadcast and three barriers.
+step the call is in), `:checkpoint` (a step reached) or `:event`; it must not communicate, and an exception it throws is
+a warning, not the call's failure (one rank failing alone would leave the others in a collective). The connect timeout
+bounds the connections (a peer that connects but never announces its rank included) and, after the root's work, its
+status writes and the acknowledgements together. Each call makes its own
+listening socket, one connection per peer, a broadcast, two reductions and two barriers.
 """
 function root_execute(f, context::Context; connect_timeout::Real = 30, status_timeout::Real = 0,
                       host::Union{Nothing,AbstractString} = nothing, label::AbstractString = "ROOT_EXECUTE_FAILURE",
                       events = nothing)
     isparallel(context) || return f()
-    connect_timeout >= 0 && status_timeout >= 0 ||
-        throw(ArgumentError("the timeouts must be zero (no limit) or positive"))
     assert_mpi_thread(context)
+    root_rank = isroot(context)
+    # What can fail on one rank before the first collective (a timeout refused, no listening socket on the root) is
+    # agreed on first, so that every rank throws and none waits in the endpoint's broadcast.
+    problem = connect_timeout >= 0 && status_timeout >= 0 ? nothing :
+        ArgumentError("the timeouts must be zero (no limit) or positive")
+    server = nothing
+    if problem === nothing && root_rank
+        server = try
+            _listen()
+        catch exception
+            problem = ErrorException("the root cannot listen for the control connections: $(sprint(showerror, exception))")
+            nothing
+        end
+    end
+    try
+        _agree_or_throw(problem, context; what = "root_execute")
+    catch
+        server === nothing || close(server)
+        rethrow()
+    end
     _note(events, :phase, "control_setup")
     _note(events, :checkpoint, "control_setup_start"; connect_timeout_s = connect_timeout, status_timeout_s = status_timeout)
-    root_rank = isroot(context)
     # the control path exists before the root's work starts, so that no MPI collective stays open while it runs
-    server = root_rank ? Sockets.listen(Sockets.ip"0.0.0.0", 0) : nothing
     endpoint = broadcast_object(root_rank ?
         (host === nothing ? string(Sockets.getipaddr()) : String(host), Int(Sockets.getsockname(server)[2])) : nothing,
         context)
@@ -94,47 +187,30 @@ function root_execute(f, context::Context; connect_timeout::Real = 30, status_ti
     _note(events, :checkpoint, "control_endpoint_ready"; host = endpoint[1], port = endpoint[2])
     peers = Sockets.TCPSocket[]
     control = nothing
-    if root_rank
-        ranks = Set{Int}()
-        accept_timed_out = Ref(false)
-        accept_timer = connect_timeout > 0 ? Timer(connect_timeout) do _
-            accept_timed_out[] = true
-            isopen(server) && close(server)
-        end : nothing
-        try
-            for _ in 1:nranks(context)-1
-                socket = Sockets.accept(server); peer = Int(read(socket, Int32))
-                peer in ranks && error("duplicate control connection from rank $peer")
-                push!(ranks, peer); push!(peers, socket)
-                _note(events, :event, "control_peer_connected"; peer_rank = peer, connected = length(ranks),
-                      expected = nranks(context) - 1)
-            end
-        catch exception
-            accept_timed_out[] && error("timed out after $connect_timeout s accepting the control connections; " *
-                                        "connected=$(length(ranks))/$(nranks(context)-1)")
-            rethrow(exception)
-        finally
-            accept_timer === nothing || close(accept_timer)
-            isopen(server) && close(server)
+    setup = nothing
+    try
+        if root_rank
+            _accept_peers!(peers, server, context, connect_timeout, events)
+        else
+            control, attempts = _connect_root(endpoint, connect_timeout)
+            _send_rank(control, rank(context))
+            _note(events, :checkpoint, "control_connected_to_root"; attempts = attempts)
         end
-    else
-        deadline = connect_timeout > 0 ? time() + connect_timeout : Inf
-        attempts = 0
-        while control === nothing
-            attempts += 1
-            try
-                control = Sockets.connect(endpoint[1], endpoint[2])
-            catch exception
-                time() >= deadline && error("timed out after $connect_timeout s connecting to the root's control " *
-                                            "at $(endpoint[1]):$(endpoint[2]); attempts=$attempts")
-                sleep(0.05)
-            end
-        end
-        write(control, Int32(rank(context))); flush(control)
-        _note(events, :checkpoint, "control_connected_to_root"; attempts = attempts)
+    catch exception
+        setup = ErrorException(sprint(showerror, exception))
+        root_rank || control === nothing || (isopen(control) && close(control))     # the root's read then ends
     end
+    # In place of a barrier: every rank agrees that every connection is made (a rank that failed reaches this too), or
+    # every rank throws with its connections closed. A rank that cannot connect at all is seen by the root at its
+    # connect timeout; with no timeout (0) the root waits for it.
     _note(events, :phase, "prelaunch_barrier")
-    barrier(context)
+    try
+        _agree_or_throw(setup, context; what = "root_execute's control connections")
+    catch
+        foreach(socket -> isopen(socket) && close(socket), peers)
+        control === nothing || (isopen(control) && close(control))
+        rethrow()
+    end
     _note(events, :checkpoint, "prelaunch_barrier_complete")
     result = nothing; success = true; message = ""
     if root_rank
@@ -147,14 +223,20 @@ function root_execute(f, context::Context; connect_timeout::Real = 30, status_ti
             success = false; message = sprint(showerror, exception, catch_backtrace())
         end
         _note(events, :checkpoint, "root_returned"; seconds = time() - started, success = success)
+        # the connect timeout bounds the status writes and the acknowledgements together: a peer that stopped reading
+        # has its connection closed at the deadline, and the writes to it fail
+        notified = time()
         notification_errors = String[]
-        for socket in peers
-            try
-                Serialization.serialize(socket, (success = success, message = message)); flush(socket)
-            catch exception
-                push!(notification_errors, sprint(showerror, exception))
+        stalled = _peer_step_error(peers, connect_timeout) do
+            for socket in peers
+                try
+                    Serialization.serialize(socket, (success = success, message = message)); flush(socket)
+                catch exception
+                    push!(notification_errors, sprint(showerror, exception))
+                end
             end
         end
+        isempty(stalled) || push!(notification_errors, "the status writes: $stalled")
         # Every rank enters the final barrier, or none does. A write to a peer that has given up waiting can still
         # succeed, so the root waits for every peer's acknowledgement (a peer that gave up has closed its socket)
         # before it lets them proceed. Otherwise it cancels the call on every peer, over connections still open (a
@@ -167,8 +249,9 @@ function root_execute(f, context::Context; connect_timeout::Real = 30, status_ti
         acknowledgements = Task[]
         if isempty(notification_errors)
             acknowledgements = [@async(read(socket, UInt8)) for socket in peers]
-            arrived = connect_timeout > 0 ? timedwait(() -> all(istaskdone, acknowledgements), connect_timeout;
-                pollint = 0.01) === :ok : (foreach(task -> (try wait(task) catch end), acknowledgements); true)
+            arrived = connect_timeout > 0 ? timedwait(() -> all(istaskdone, acknowledgements),
+                max(connect_timeout - (time() - notified), 0.01); pollint = 0.01) === :ok :
+                (foreach(task -> (try wait(task) catch end), acknowledgements); true)
             if !arrived
                 acknowledgement_error = "not every acknowledgement arrived within $connect_timeout s"
             else

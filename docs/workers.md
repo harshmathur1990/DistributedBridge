@@ -131,8 +131,11 @@ end
 After `f` returns, the root sends each rank its status and waits for every acknowledgement before it lets them into the
 final barrier; if a rank gave up waiting (`status_timeout`) or an acknowledgement is missing, the root cancels the call
 on every rank instead and all of them throw, so that no rank is left in the barrier. A failure that leaves it unknown
-whether a rank is in the barrier already aborts the job (with `label`). `events(kind, name; data...)`, if given, is told
-each step, for an application's diagnostics.
+whether a rank is in the barrier already aborts the job (with `label`). Before the root's work, the ranks agree that
+the arguments are valid, that the root listens and that every connection is made (the connect timeout bounds each
+connection, a peer that connects but never says which rank it is included): a failure on any rank fails the call on
+every rank, none left in a collective. `events(kind, name; data...)`, if given, is told each step, for an application's
+diagnostics; an exception it throws is a warning, never the call's failure.
 
 ## A worker of several ranks
 
