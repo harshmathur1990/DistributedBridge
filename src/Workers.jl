@@ -533,7 +533,8 @@ function Base.close(w::WorkerClient; timeout::Real = 60)
         if w.open
             w.open = false
             try
-                _within(w.socket, timeout, "the worker's answer to the shutdown") do
+                # what is left of close's deadline (waiting for another task's request may have used some of it)
+                _within(w.socket, max(deadline - time(), 0.0), "the worker's answer to the shutdown") do
                     _put_head(w.head, _SHUTDOWN, 0x00, 0, "", NamedTuple(), ())
                     write(w.socket, take!(w.head)); flush(w.socket)
                     frame = _read_frame(w.socket)

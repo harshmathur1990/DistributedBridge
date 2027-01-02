@@ -160,6 +160,16 @@ Base.getindex(z::ZeroBased{T,N}, i::Vararg{Int,N}) where {T,N} = z.a[(i .+ 1)...
         problems = close(w; timeout = 3)
         @test length(problems) == 2 && occursin("shutdown", problems[1]) && !process_running(w.process)
         @test time() - started < 20
+        # a close that first waits for another task's request keeps its one deadline for the shutdown's answer too:
+        # 4 s of the request, then the rest of 5 s for the BYE that never comes (not another 5 s)
+        w = launch_worker(`$python $hang shutdown`; host = "127.0.0.1", directory, name = "hang", timeout = 30,
+                          environment)
+        running = @async execute!(NamedTuple(), w, :wait, NamedTuple(); metadata = (seconds = 4.0,))
+        sleep(0.5)
+        started = time()
+        problems = close(w; timeout = 5)
+        @test fetch(running) == NamedTuple() && any(p -> occursin("shutdown", p), problems)
+        @test time() - started < 7.5 && !process_running(w.process)
     end
 
     # a token the worker rejects: the launch fails with the worker's message, and the worker is stopped
