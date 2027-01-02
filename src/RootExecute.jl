@@ -123,18 +123,12 @@ end
 
 _close_quietly(socket) = try close(socket) catch end      # a socket whose connection has not started cannot be closed
 
-# A peer's connection to the root, retried until the connect timeout (0: no limit). The deadline is absolute: the root's
-# host is resolved within it, an attempt still pending when it passes (a listener whose backlog is full) has its
-# socket closed, which ends it, and a connection made after it is refused.
-function _connect_root(endpoint, connect_timeout)
-    deadline = connect_timeout > 0 ? time() + connect_timeout : Inf
+# A peer's connection to the root's resolved `address`, retried until `deadline` (an absolute time; Inf: no limit): an
+# attempt still pending when it passes (a listener whose backlog is full) has its socket closed, which ends it, and a
+# connection made after it is refused.
+function _connect_root(address, endpoint, connect_timeout, deadline)
     expired() = error("timed out after $connect_timeout s connecting to the root's control at " *
                       "$(endpoint[1]):$(endpoint[2])")
-    address = try
-        _resolve(endpoint[1], deadline)
-    catch exception
-        time() >= deadline ? expired() : rethrow()
-    end
     attempts = 0
     while true
         attempts += 1
@@ -166,7 +160,8 @@ worker the root drives may need those cores). When `f` throws, every rank throws
 every rank calls it, in the same order as its other collectives. On a serial context it only calls `f()`.
 
 The steps: the ranks agree that the arguments are valid and that the root listens on a free port; the root announces
-the port (`host`, default the root's IP address) with an object broadcast; every other rank connects within
+the port (`host`, default the root's IP address) with an object broadcast; the ranks agree that every other rank
+resolved that host; every other rank connects within
 `connect_timeout` seconds (0: no limit) and announces its rank, and the ranks agree that every connection is made
 (otherwise every rank throws, its connections closed, none left in a collective); the root runs `f`;
 it sends each peer its status, which the peer acknowledges (within `status_timeout` seconds of starting to wait; 0: no
@@ -181,7 +176,7 @@ step the call is in), `:checkpoint` (a step reached) or `:event`; it must not co
 a warning, not the call's failure (one rank failing alone would leave the others in a collective). The connect timeout
 bounds the connections (a peer that connects but never announces its rank included) and, after the root's work, its
 status writes and the acknowledgements together. Each call makes its own
-listening socket, one connection per peer, a broadcast, two reductions and two barriers.
+listening socket, one connection per peer, a broadcast, three reductions and a barrier.
 """
 function root_execute(f, context::Context; connect_timeout::Real = 30, status_timeout::Real = 0,
                       host::Union{Nothing,AbstractString} = nothing, label::AbstractString = "ROOT_EXECUTE_FAILURE",
@@ -212,9 +207,27 @@ function root_execute(f, context::Context; connect_timeout::Real = 30, status_ti
     _note(events, :checkpoint, "control_setup_start"; connect_timeout_s = connect_timeout, status_timeout_s = status_timeout)
     # the control path exists before the root's work starts, so that no MPI collective stays open while it runs
     endpoint = broadcast_object(endpoint, context)
-    # some MPI transports need the root to keep entering MPI until every peer has consumed the endpoint: finish that
-    # exchange before the root blocks in accept, or a peer can remain inside the broadcast and never connect
-    barrier(context)
+    # Each peer resolves the root's host (within the connect timeout), and the ranks agree that every peer could: a
+    # resolution that fails on one peer fails the call on every rank before the root waits in accept, whatever the
+    # timeout. This reduction also keeps the root in MPI until every peer has consumed the endpoint, which some MPI
+    # transports need before the root blocks in accept (a peer could otherwise remain inside the broadcast).
+    deadline = connect_timeout > 0 ? time() + connect_timeout : Inf
+    address = nothing; resolution = nothing
+    if !root_rank
+        try
+            address = _resolve(endpoint[1], deadline)
+        catch exception
+            resolution = ErrorException(time() >= deadline ?
+                "timed out after $connect_timeout s connecting to the root's control at $(endpoint[1]):$(endpoint[2])" :
+                "cannot resolve the root's control host $(endpoint[1]): $(sprint(showerror, exception))")
+        end
+    end
+    try
+        _agree_or_throw(resolution, context; what = "root_execute's control endpoint")
+    catch
+        server === nothing || close(server)
+        rethrow()
+    end
     _note(events, :checkpoint, "control_endpoint_ready"; host = endpoint[1], port = endpoint[2])
     peers = Sockets.TCPSocket[]
     control = nothing
@@ -223,7 +236,7 @@ function root_execute(f, context::Context; connect_timeout::Real = 30, status_ti
         if root_rank
             _accept_peers!(peers, server, context, connect_timeout, events)
         else
-            control, attempts = _connect_root(endpoint, connect_timeout)
+            control, attempts = _connect_root(address, endpoint, connect_timeout, deadline)
             _send_rank(control, rank(context))
             _note(events, :checkpoint, "control_connected_to_root"; attempts = attempts)
         end

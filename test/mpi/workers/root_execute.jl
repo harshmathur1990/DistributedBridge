@@ -105,6 +105,11 @@ function exercise(context)
                           host = gethostname(), connect_timeout = 1)
         check(time() - started < 4.5, "a resolution that outlived its deadline ($(time() - started) s)")
         r == quitter && check(occursin("timed out after 1 s connecting", message), "a slow resolver: $message")
+        # a peer that cannot resolve the root's host at all, with no connect timeout: agreed on before the root waits in
+        # accept (which would otherwise never end)
+        message = failing(() -> @eval(DistributedBridge, _lookup(host) = error("no such host")), quitter;
+                          host = gethostname(), connect_timeout = 0)
+        r == quitter && check(occursin("cannot resolve the root's control host", message), "no resolution: $message")
         # the peers' connection attempts go to an address that never answers: each attempt ends at the deadline
         started = time()
         message = failing(() -> @eval(DistributedBridge, _local_address() = "10.255.255.1"), root)

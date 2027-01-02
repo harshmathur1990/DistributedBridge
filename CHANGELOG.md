@@ -10,7 +10,7 @@ and Python packages are released together with the same version number.
   agreement (acknowledge, then proceed or cancel) makes every rank enter the final barrier or none; a failure that
   leaves it unknown aborts the job. Before the root's work, the ranks agree on the arguments, on the root's listening
   socket and address and on every connection (the connect timeout covers accepting, reading a peer's rank, resolving
-  the root's host and each connection attempt, and later the status writes with the acknowledgements), so that a setup failure on any rank fails
+  the root's host, which the ranks also agree on, and each connection attempt, and later the status writes with the acknowledgements), so that a setup failure on any rank fails
   the call everywhere; a peer that stops reading its status has its connection severed at the deadline while the
   healthy peers get the cancellation. A connection closed at a deadline is severed first (shutdown), since `close`
   waits for a pending write; the worker client's deadlines and its cancellation of a running request do the same. Connect and status
