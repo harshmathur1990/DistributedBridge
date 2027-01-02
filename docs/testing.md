@@ -15,6 +15,7 @@ correct values can be computed independently.
 | julia | `Pkg.test()`: the serial Julia tests | any machine with Julia |
 | mpi | `test/mpi/run.jl`: each MPI program in `test/mpi/workers/` on 1 to 4 ranks | a machine with Julia and MPI |
 | python | `tests/` with unittest, including multi-process Gloo tests | a machine with Python (and PyTorch for the distributed tests) |
+| integration | `test/integration/workers.jl`: the Julia client against a Python worker of 1 process and of 3 Gloo ranks | a machine with Julia, Python and PyTorch (the Python host) |
 
 Each part writes a log to `OUTPUT_DIR/<part>.log`, and `OUTPUT_DIR/summary.txt` lists PASS or FAIL per part. Hosts and
 interpreters can be set per site with `REGRESSION_ENV=/path/to/site.env` (see the script's header).

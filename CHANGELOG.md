@@ -5,6 +5,17 @@ and Python packages are released together with the same version number.
 
 ## Unreleased
 
+- Julia client and Python worker: a worker registers operations by name (`Operation`, `ArraySpec` with dtype, number
+  of dimensions, the axis its ranks split along, reusable inputs, optional outputs) and serves them over one socket
+  (`Server`); the Julia client starts it (`launch_worker`, a fresh token and a port file: no port found free first) or
+  connects to it (`connect_worker`) and sends requests (`execute!`). A new protocol of self-describing frames
+  (`docs/design/worker-protocol.md`): binary metadata, every array with its dtype and dimensions, the operations and
+  their arrays announced at the handshake with version negotiation, error frames for refused requests (the worker keeps
+  serving) and fatal ones, reused inputs handed back as the same objects, optional request timeouts, shutdown with
+  terminate and kill. Arrays move between the socket and their own memory, or a chunk at a time when converted. A
+  worker of several ranks (`TorchRanks`) broadcasts each request on a gloo group, scatters the inputs and gathers the
+  outputs along their axes. Tested on one process and on three gloo ranks from Julia (the regression's new
+  `integration` part) and from Python.
 - Documentation: the published pages describe the library on its own terms, without reference to the application it
   was extracted from; the design notes (the extraction audit and the roadmap) stay in `docs/design/` but are no longer
   part of the site. A new page, "How the pieces fit", follows one example application (an ocean model fitted to

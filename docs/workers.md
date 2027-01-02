@@ -1,0 +1,136 @@
+# Julia client and Python worker
+
+A Julia program (usually its MPI root) can hand work to a Python program that runs on its own processes: a neural
+network on GPUs, a library that exists only in Python. The Python program is a **worker**: it registers operations by
+name, each with the arrays it takes and returns, and serves them over one socket. The Julia side is a **client**: it
+starts the worker (or connects to a running one) and sends requests. The worker may have one process or many (under
+`torchrun` or `srun`); its rank 0 talks to the client and spreads each request over the others.
+
+```julia
+using DistributedBridge
+
+worker = launch_worker(`python my_worker.py`; directory = "logs")   # starts it, waits for it to answer
+y = zeros(Float32, 3, 512, 512)
+execute!((y = y,), worker, :smooth, (x = x,); metadata = (width = 2.5,))
+close(worker)                                                       # asks it to stop; stops the process if needed
+```
+
+```python
+import numpy as np
+from distributed_bridge.worker import ArraySpec, Operation, Refused, Server, environment
+
+def smooth(metadata, inputs):
+    return {"y": my_filter(inputs["x"], metadata["width"])}
+
+def check(metadata, shapes, world):
+    if metadata["width"] <= 0:
+        raise Refused("width must be positive")
+
+operations = {"smooth": Operation([ArraySpec("x", "float32", 3, axis=2)],
+                                  [ArraySpec("y", "float32", 3, axis=2)], smooth, check)}
+launch = environment()                       # the token and port file the client passed
+listener, port = Server.listen(launch["port"], launch["bind_host"], launch["port_file"])
+Server(launch["token"], operations).serve(listener)
+```
+
+## Operations and their arrays
+
+An `Operation` lists its inputs and outputs, each an `ArraySpec(name, dtype, ndims, axis=None, reusable=False,
+optional=False)`:
+
+- `dtype`: `"float32"`, `"float64"`, `"int32"`, `"int64"` or `"uint8"`: the type the array has on the wire and in the
+  operation.
+- `axis` (1-based): the dimension along which a worker of several ranks splits the array (each rank gets a contiguous
+  slab, balanced as `partition_range` gives). Without it the array stays on rank 0.
+- `reusable` (inputs): the worker may keep the array for later requests (below).
+- `optional` (outputs): the operation does not always return it.
+
+`run(metadata, inputs)` runs on every rank with this rank's slab of each input (a dict by name) and returns a dict of
+this rank's slabs of the outputs. The outputs it returns that are split over the ranks must be the same on every rank
+(decided from the request, never from local data); an output without an axis comes from rank 0, and the other ranks may
+leave it out. `validate(metadata, shapes, world)` is optional: it sees the metadata and the global shape of every
+input, runs on every rank alike before any data moves, and refuses the request by raising `Refused`.
+
+When the client connects, the worker announces every operation with its arrays; `worker_operations(worker)` returns
+them, and the client checks each request against them before it sends anything.
+
+## Requests
+
+`execute!(outputs, worker, operation, inputs; metadata, inputs_name, reuse_inputs, timeout)`:
+
+- `inputs`: a NamedTuple of arrays, by the names the worker announced. Each is sent as the announced element type,
+  from its own memory when it already is a dense array of that type, otherwise converted a chunk (16 MiB) at a time, so
+  nothing the size of the array is allocated.
+- `metadata`: a NamedTuple of `Bool`, integer, float and string values, sent in binary (a `Float32` value arrives exact).
+- `outputs`: a NamedTuple of arrays of the right sizes, of any element type: each output is received into its array,
+  converted as it arrives. The result says, per name, whether the worker returned it (an absent optional output leaves
+  its array as it was).
+
+Arrays cross in column-major order: a Julia array and the numpy array the operation sees have the same shape and the
+same index order. Requests are one at a time; calls from several tasks are serialized.
+
+**Reused inputs.** A request with `inputs_name = "set"` lets the worker keep its `reusable` inputs under that name. A
+later request with `reuse_inputs = true` and the same name leaves them out, and the operation receives the very same
+objects it received before, so it can tell by identity (`is`) that two requests share their inputs. Only the client
+knows whether the inputs are unchanged; the worker checks only their shapes.
+
+## Failures
+
+| What happened | What the client sees | The worker |
+|---|---|---|
+| the request breaks the announced contract (a missing or unknown input, wrong number of dimensions) | `ArgumentError`, nothing sent | keeps serving |
+| the worker refuses it (its validation, inputs to reuse that it does not hold, an unknown operation) | `WorkerError` with `fatal = false` | keeps serving |
+| an output array of the wrong size | `DimensionMismatch`, after the reply was read to its end | keeps serving |
+| the operation raised, or a rank died | `WorkerError` with `fatal = true`, or the closed connection | has stopped; the client is closed |
+| no answer within `timeout` seconds | an error; the connection is closed | stops when it finds the connection closed |
+
+A refusal is decided on every rank alike, from the same broadcast description of the request, before any data moves.
+The worker then reads and drops the payloads, so the connection stays in step.
+
+## Starting and stopping
+
+`launch_worker(command; host, directory, name, timeout, environment)` starts the worker with its output in a log file in
+`directory`, and passes it a fresh secret token and a port file through the environment (`BRIDGE_WORKER_TOKEN`,
+`BRIDGE_WORKER_PORT_FILE`, `BRIDGE_WORKER_PORT`); `environment()` reads them in Python. The worker binds a free port and
+writes it to the port file, which the client waits for, so no port has to be found free first. A worker that exits, or
+does not answer within `timeout` seconds, is stopped and the launch throws. `connect_worker(host, port; token, ...)`
+connects to a worker started some other way (for example by a batch script on GPU nodes).
+
+`close(worker; timeout)` sends a shutdown, which the worker acknowledges before every rank leaves; then it waits for
+the worker's process, terminates it after `timeout` seconds and kills it 10 s later. It returns the problems it met,
+and never throws. A worker whose client closes the connection between requests stops too.
+
+`worker_memory(worker)` returns every rank's memory (on a GPU rank: peak allocated since the last call, reserved, the
+device's total; on a CPU rank: the process's peak and resident memory and the node's).
+
+## A worker of several ranks
+
+Under `torchrun` (or any launcher that sets the PyTorch environment), the worker starts its process group and passes
+`TorchRanks` to the server:
+
+```python
+import torch
+from distributed_bridge.torch import TorchRanks, start_process_group
+
+start_process_group(device)
+ranks = TorchRanks(device)
+listener = None
+if ranks.rank == 0:
+    listener, port = Server.listen(launch["port"], launch["bind_host"], launch["port_file"])
+Server(launch["token"], operations, ranks).serve(listener)
+```
+
+Rank 0 reads each request and broadcasts its description on a gloo group (the other ranks wait there between requests,
+without a time limit and without spinning a GPU). The inputs with an axis are scattered and the outputs gathered with
+[`scatter_slabs` and `gather_slabs`](python-slabs.md), through `device`; no device memory is held between requests.
+
+The messages are described in `docs/design/worker-protocol.md` in the repository.
+
+## Tests
+
+`tests/test_worker.py` runs the server on one process against a client written from the protocol: the handshake, every
+dtype, refusals, reused inputs, the memory request, shutdown and a failing operation. `test/integration/workers.jl`
+(the regression's `integration` part) runs the Julia client against `tests/worker_fixture.py`, on one process and on
+three gloo ranks under `torchrun`: round trips (an array larger than the conversion chunk, conversions both ways,
+binary metadata), refusals, reused inputs and their identity, optional outputs, the memory request, allocations that do
+not grow with the array, a timeout, a failing operation, a rank that dies and a rejected token.

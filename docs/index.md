@@ -9,8 +9,8 @@ redistribution.
     No release yet. The communication operations are added one at a time, each with its tests and documentation.
     Available now: the Julia
     [context, collectives and Cartesian layouts](julia-context.md), [scatter and gather plans](julia-transfers.md), [halo exchange plans](julia-halos.md),
-    [irregular exchanges and pieces](julia-irregular.md) and the Python
-    [slab scatter and gather](python-slabs.md).
+    [irregular exchanges and pieces](julia-irregular.md), the Python
+    [slab scatter and gather](python-slabs.md), and the [Julia client and Python worker](workers.md).
 
 ## Why a separate library
 
