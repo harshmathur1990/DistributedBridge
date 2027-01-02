@@ -19,7 +19,8 @@ and Python packages are released together with the same version number.
   Every plan compares its digest (kind first) before any collective of its own, and takes its tag only after every
   check, so ranks creating different kinds of plan fail together. Piece transfers check each rank's order (a piece
   skipped, repeated or out of order aborts the job, as equal lengths would swap silently) and every buffer of a batched
-  scatter before the first message; its buffers come in a `Vector{Vector{T}}`. A call that breaks a piece or segment
+  scatter before the first message; its buffers come in a `Vector{Vector{T}}`. A segment plan's element type needs a `zero`
+  (checked at creation), and a piece plan's direction is compared by identity, so neither fails on one rank alone. A call that breaks a piece or segment
   plan aborts the job. Tested on 1-4 ranks, with the root at rank 0 and at the
   last rank: received values against their senders, the adjoint against the transpose, the dot-product identity, and
   the sums bitwise against the serial order.

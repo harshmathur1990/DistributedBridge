@@ -46,7 +46,8 @@ end
 
 function PieceTransferPlan(context::Context, T, lengths, owners; direction = :scatter, buffer = nothing)
     problem = _pieces_argument_problem(context, T, lengths, owners, buffer)
-    problem === nothing && !(direction in (:scatter, :gather)) &&
+    # identity comparisons: `in` compares with ==, which for `missing` gives `missing`, a TypeError on this rank alone
+    problem === nothing && !(direction === :scatter || direction === :gather) &&
         (problem = ArgumentError("direction must be :scatter or :gather, not $(repr(direction))"))
     problem === nothing && direction === :gather && any(o -> length(o) != 1, owners) &&
         (problem = ArgumentError("a piece of a gather has one owner"))
@@ -263,6 +264,7 @@ struct SegmentReducePlan{T}
     segments::Vector{Int}           # the segments this rank takes part in
     owned::Vector{Int}              # those it owns
     accumulator::Vector{T}
+    zero::T                         # the first owner's sum so far
     buffer::Vector{T}               # the root's received totals (lent or own)
     needed::Int                     # the elements `buffer` must hold on this rank
     position::Base.RefValue{Int}    # the index in `segments` of the next step
@@ -277,6 +279,10 @@ function SegmentReducePlan(context::Context, T, lengths, owners; buffer = nothin
         forward = all(s -> first(owners[s-1]) <= first(owners[s]) && last(owners[s-1]) <= last(owners[s]), 2:length(owners))
         forward || (problem = ArgumentError("the owner ranges must move forward: their first and last ranks never decrease"))
     end
+    # the first owner starts from zero(T): a type without one is refused here, on every rank, not at the first owner's
+    # step while the next owners wait for it
+    start = problem === nothing ? _zero_of(T) : nothing
+    start isa Exception && (problem = start)
     me, top = rank(context), root(context)
     accumulator = problem !== nothing ? 0 : maximum((lengths[s] for s in eachindex(lengths) if me in owners[s]); init = 0)
     needed = problem !== nothing || me != top ? 0 :
@@ -290,11 +296,22 @@ function SegmentReducePlan(context::Context, T, lengths, owners; buffer = nothin
     tag = _reserve_tags!(context, 1, _digest("segments", string(T), sizeof(T), n, top, L, first.(O), last.(O)))
     segments = [s for s in eachindex(O) if me in O[s] || me == top]
     return SegmentReducePlan{T}(context, L, O, segments, [s for s in segments if me in O[s]], Vector{T}(undef, accumulator),
-                                buffer === nothing ? Vector{T}(undef, needed) : buffer, needed, Ref(1), Ref(false),
+                                start, buffer === nothing ? Vector{T}(undef, needed) : buffer, needed, Ref(1), Ref(false),
                                 messages ? MPI.Datatype(T) : MPI.DATATYPE_NULL, tag)
 end
 
 local_pieces(plan::SegmentReducePlan) = plan.owned
+
+# zero(T) as a T, or the exception that says why there is none
+function _zero_of(::Type{T}) where T
+    z = try
+        zero(T)
+    catch exception
+        return ArgumentError("the element type $T has no zero ($(sprint(showerror, exception)))")
+    end
+    z isa T || return ArgumentError("zero($T) is a $(typeof(z)), not a $T")
+    return z
+end
 
 """The segments this rank takes part in, in the order it walks them: those it owns, and every segment on the root."""
 reduce_segments(plan::SegmentReducePlan) = plan.segments
@@ -313,7 +330,7 @@ function segment_accumulator!(plan::SegmentReducePlan{T}, s::Integer) where T
     me in plan.owners[s] || _piece_fail(ArgumentError("rank $me does not own segment $s"), plan.context)
     accumulator = view(plan.accumulator, 1:plan.lengths[s])
     if me == first(plan.owners[s])
-        fill!(accumulator, zero(T))
+        fill!(accumulator, plan.zero)
     else
         _receive!(plan.accumulator, plan.lengths[s], plan.datatype, me - 1, plan.tag, _comm(plan.context))
     end

@@ -238,6 +238,9 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         @test_throws ArgumentError ordered_segment_reduce!(segments, 1)    # the accumulator comes first
         @test_throws ArgumentError segment_accumulator!(segments, 2)       # out of order
         @test_throws ArgumentError SegmentReducePlan(context, Float64, [1, 1], [0:0, 0:-1])
+        # a bits type without zero, and a direction that == cannot compare, are refused as arguments
+        @test_throws ArgumentError SegmentReducePlan(context, Tuple{Int,Int}, [1], [0:0])
+        @test_throws ArgumentError PieceTransferPlan(context, Float64, [1], [0:0]; direction = missing)
         # the tags: one per plan
         a = IrregularExchangePlan(context, Float64, [1], [1]); b = PieceTransferPlan(context, Float64, [1], [0:0])
         c = SegmentReducePlan(context, Float64, [1], [0:0])

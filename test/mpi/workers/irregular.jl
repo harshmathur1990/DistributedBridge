@@ -177,7 +177,9 @@ function exercise(context)
             ("an owner past the last rank", () -> PieceTransferPlan(context, Float64, [1, 2], [0:0, last_ ? (0:n) : (0:0)]), ArgumentError),
             ("two owners of a gathered piece", () -> PieceTransferPlan(context, Float64, [1], [last_ ? (0:n-1) : (0:0)]; direction = :gather), ArgumentError),
             ("an unknown direction", () -> PieceTransferPlan(context, Float64, [1], [0:0]; direction = last_ ? :both : :scatter), ArgumentError),
-            ("owners that move back", () -> SegmentReducePlan(context, Float64, [1, 1], last_ ? [0:n-1, 0:0] : [0:0, 0:0]), ArgumentError))
+            ("owners that move back", () -> SegmentReducePlan(context, Float64, [1, 1], last_ ? [0:n-1, 0:0] : [0:0, 0:0]), ArgumentError),
+            ("a type without zero", () -> SegmentReducePlan(context, last_ ? Tuple{Int,Int} : Float64, [1], [0:0]), ArgumentError),
+            ("a missing direction", () -> PieceTransferPlan(context, Float64, [1], [0:0]; direction = last_ ? missing : :scatter), ArgumentError))
         # on one rank, a range of every rank is one owner, and cannot move back
         n == 1 && label in ("two owners of a gathered piece", "owners that move back") && continue
         check(refused(make, kind), "$label on the last rank")

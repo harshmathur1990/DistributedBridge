@@ -88,7 +88,8 @@ The owner ranges must move forward: from one segment to the next, neither their 
 Each rank then owns consecutive segments, and the segments it shares with the next rank come last. Every step is
 blocking, and because every rank walks the segments in the same order, the chain cannot deadlock. On the root,
 `ordered_segment_reduce!` returns each segment's total. When the root is the last owner, the total is its own
-accumulator; otherwise it is received into `buffer` (shared, or the plan's own). Other ranks get an empty view.
+accumulator; otherwise it is received into `buffer` (shared, or the plan's own). Other ranks get an empty view. The
+element type needs a `zero`, which the first owner starts from: one without is refused when the plan is created.
 
 ## Creation, failures and tags
 
