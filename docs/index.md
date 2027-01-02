@@ -6,11 +6,11 @@ Python, including domain decomposition, distributed data exchange, persistent co
 redistribution.
 
 !!! warning "Status"
-    No release yet. The library is being extracted from FFNOML, where these operations run in production. The
-    communication operations are added one at a time, each with its tests and documentation. Available now: the Julia
+    No release yet. The communication operations are added one at a time, each with its tests and documentation.
+    Available now: the Julia
     [context, collectives and Cartesian layouts](julia-context.md), [scatter and gather plans](julia-transfers.md), [halo exchange plans](julia-halos.md),
     [irregular exchanges and pieces](julia-irregular.md) and the Python
-    [slab scatter and gather](python-slabs.md). Everything else in the design documents is planned, not available.
+    [slab scatter and gather](python-slabs.md).
 
 ## Why a separate library
 
@@ -21,7 +21,8 @@ the communication, and the breakage often shows only on many nodes.
 
 DistributedBridge holds the communication part, with its own tests. An application describes its arrays (element
 type, size, decomposition) and what it wants done with them; the library chooses message order, tags and buffers,
-packs and unpacks, and reports failures.
+packs and unpacks, and reports failures. [How the pieces fit](overview.md) follows one example application, an ocean
+model fitted to acoustic measurements, through every operation the library provides.
 
 ## Design goals
 
@@ -43,7 +44,7 @@ MPI or PyTorch application calls directly.
 
 ## Where to go next
 
+- [How the pieces fit: an example application](overview.md)
 - [Installation](installation.md)
 - [Testing and validation](testing.md)
 - [Development](development.md)
-- [Design: architectural audit](design/phase0-audit.md) and [roadmap](design/roadmap.md)

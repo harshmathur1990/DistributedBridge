@@ -5,9 +5,9 @@ independently parallelised scientific applications. It provides reusable communi
 Python, including domain decomposition, distributed data exchange, persistent computational workers and adjoint-aware
 redistribution.
 
-**Status:** no release yet. The library is being extracted from FFNOML; this version contains the packages, the test
-harnesses, the regression suite and the design. See [docs/design/phase0-audit.md](docs/design/phase0-audit.md) for the
-planned API and migration, and [docs/design/roadmap.md](docs/design/roadmap.md) for the release plan.
+**Status:** no release yet. The communication operations are added one at a time, each with its tests and
+documentation; [the documentation](docs/index.md) lists those available. The design notes behind the library and its
+release plan are in [docs/design/](docs/design/) (not part of the published documentation).
 
 | Path | Content |
 |---|---|

@@ -23,7 +23,7 @@ x and `wy` y indices: a halo's values come from the next rank only.
 
 ## Forward
 
-Two stages, as FFNOML's halos had them. The x stage fills the `wx` columns on each side of the block's own rows from the
+Two stages. The x stage fills the `wx` columns on each side of the block's own rows from the
 x neighbours; the y stage then fills the `wy` rows on each side across the whole padded x extent, x halos included, so
 the corners come from the diagonal neighbours through the y stage. A neighbour is `neighbour(layout, r, axis, ±1)`:
 across the edge of the grid along an axis the layout makes periodic (with one rank along that axis, the rank is its own
