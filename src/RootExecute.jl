@@ -13,6 +13,8 @@ _let_peer_proceed(socket) = (write(socket, _STATUS_PROCEED); flush(socket); noth
 _listen() = Sockets.listen(Sockets.ip"0.0.0.0", 0)
 _send_rank(control, r) = (write(control, Int32(r)); flush(control); nothing)
 _receive_rank(socket) = Int(read(socket, Int32))
+_receive_status(control) = Serialization.deserialize(control)
+_local_address() = string(Sockets.getipaddr())
 
 """How long a peer waits for the root's PROCEED or CANCEL after acknowledging its status [s; 0: no limit]. The root sends
 one as soon as every acknowledgement has arrived or its wait for them (`connect_timeout`) has ended; with no connect
@@ -39,7 +41,7 @@ function _peer_step_error(f, peers, seconds)
         lock(guard) do
             finished[] && return
             expired[] = true
-            foreach(socket -> isopen(socket) && close(socket), peers)
+            foreach(_sever, peers)
         end
     end : nothing
     try
@@ -75,7 +77,7 @@ function _accept_peers!(peers, server, context::Context, connect_timeout, events
         lock(guard) do
             timed_out[] = true
             isopen(server) && close(server)
-            socket = pending[]; socket === nothing || (isopen(socket) && close(socket))
+            socket = pending[]; socket === nothing || _sever(socket)
         end
     end : nothing
     try
@@ -107,18 +109,25 @@ function _accept_peers!(peers, server, context::Context, connect_timeout, events
     return peers
 end
 
-# A peer's connection to the root, retried until the connect timeout (0: no limit)
+# A peer's connection to the root, retried until the connect timeout (0: no limit). The deadline is absolute: an attempt
+# still pending when it passes (a listener whose backlog is full) has its socket closed, which ends it.
 function _connect_root(endpoint, connect_timeout)
     deadline = connect_timeout > 0 ? time() + connect_timeout : Inf
     attempts = 0
     while true
         attempts += 1
+        socket = Sockets.TCPSocket()
+        timer = isfinite(deadline) ? Timer(_ -> isopen(socket) && close(socket), max(deadline - time(), 0.001)) : nothing
         try
-            return Sockets.connect(endpoint[1], endpoint[2]), attempts
+            Sockets.connect(socket, endpoint[1], endpoint[2])
+            return socket, attempts
         catch exception
+            isopen(socket) && close(socket)
             time() >= deadline && error("timed out after $connect_timeout s connecting to the root's control at " *
                                         "$(endpoint[1]):$(endpoint[2]); attempts=$attempts")
             sleep(0.05)
+        finally
+            timer === nothing || close(timer)
         end
     end
 end
@@ -156,17 +165,17 @@ function root_execute(f, context::Context; connect_timeout::Real = 30, status_ti
     isparallel(context) || return f()
     assert_mpi_thread(context)
     root_rank = isroot(context)
-    # What can fail on one rank before the first collective (a timeout refused, no listening socket on the root) is
-    # agreed on first, so that every rank throws and none waits in the endpoint's broadcast.
+    # What can fail on one rank before the first collective (a timeout refused, no listening socket or no address on the
+    # root) is agreed on first, so that every rank throws and none waits in the endpoint's broadcast.
     problem = connect_timeout >= 0 && status_timeout >= 0 ? nothing :
         ArgumentError("the timeouts must be zero (no limit) or positive")
-    server = nothing
+    server = nothing; endpoint = nothing
     if problem === nothing && root_rank
-        server = try
-            _listen()
+        try
+            server = _listen()
+            endpoint = (host === nothing ? _local_address() : String(host), Int(Sockets.getsockname(server)[2]))
         catch exception
             problem = ErrorException("the root cannot listen for the control connections: $(sprint(showerror, exception))")
-            nothing
         end
     end
     try
@@ -178,9 +187,7 @@ function root_execute(f, context::Context; connect_timeout::Real = 30, status_ti
     _note(events, :phase, "control_setup")
     _note(events, :checkpoint, "control_setup_start"; connect_timeout_s = connect_timeout, status_timeout_s = status_timeout)
     # the control path exists before the root's work starts, so that no MPI collective stays open while it runs
-    endpoint = broadcast_object(root_rank ?
-        (host === nothing ? string(Sockets.getipaddr()) : String(host), Int(Sockets.getsockname(server)[2])) : nothing,
-        context)
+    endpoint = broadcast_object(endpoint, context)
     # some MPI transports need the root to keep entering MPI until every peer has consumed the endpoint: finish that
     # exchange before the root blocks in accept, or a peer can remain inside the broadcast and never connect
     barrier(context)
@@ -223,20 +230,30 @@ function root_execute(f, context::Context; connect_timeout::Real = 30, status_ti
             success = false; message = sprint(showerror, exception, catch_backtrace())
         end
         _note(events, :checkpoint, "root_returned"; seconds = time() - started, success = success)
-        # the connect timeout bounds the status writes and the acknowledgements together: a peer that stopped reading
-        # has its connection closed at the deadline, and the writes to it fail
+        # The connect timeout bounds the status writes and the acknowledgements together. Each write runs on its own: at
+        # the deadline, only the connections whose writes have not finished (a peer that stopped reading) are closed;
+        # the others stay open, so that the healthy peers, some of which may have acknowledged already, get the
+        # cancellation below rather than a reset connection.
         notified = time()
         notification_errors = String[]
-        stalled = _peer_step_error(peers, connect_timeout) do
-            for socket in peers
-                try
-                    Serialization.serialize(socket, (success = success, message = message)); flush(socket)
-                catch exception
-                    push!(notification_errors, sprint(showerror, exception))
-                end
+        status = (success = success, message = message)
+        writes = [@async(try
+                             Serialization.serialize(socket, status); flush(socket); ""
+                         catch exception
+                             sprint(showerror, exception)
+                         end) for socket in peers]
+        connect_timeout > 0 ? timedwait(() -> all(istaskdone, writes), connect_timeout; pollint = 0.01) :
+                              foreach(wait, writes)
+        for (index, (socket, write_task)) in enumerate(zip(peers, writes))
+            if istaskdone(write_task)
+                failure = fetch(write_task)
+                isempty(failure) || push!(notification_errors, failure)
+            else
+                _sever(socket)                              # the stalled write fails, and its task ends
+                push!(notification_errors, "the status write to peer $index did not finish within $connect_timeout s")
             end
         end
-        isempty(stalled) || push!(notification_errors, "the status writes: $stalled")
+        foreach(wait, writes)
         # Every rank enters the final barrier, or none does. A write to a peer that has given up waiting can still
         # succeed, so the root waits for every peer's acknowledgement (a peer that gave up has closed its socket)
         # before it lets them proceed. Otherwise it cancels the call on every peer, over connections still open (a
@@ -309,7 +326,7 @@ function root_execute(f, context::Context; connect_timeout::Real = 30, status_ti
         end : nothing
         acknowledged = false; cancelled = false
         status = try
-            value = Serialization.deserialize(control)
+            value = _receive_status(control)
             lock(() -> timed_out[] || (received[] = true), guard)
             received[] || error("the status arrived as the timeout closed the connection")
             acknowledged = true       # from here the root may have the acknowledgement, even if writing it fails

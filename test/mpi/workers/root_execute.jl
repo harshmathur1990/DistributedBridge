@@ -66,6 +66,8 @@ function exercise(context)
             r == on && @eval DistributedBridge begin          # the library's definitions again
                 _listen() = Sockets.listen(Sockets.ip"0.0.0.0", 0)
                 _send_rank(control, r) = (write(control, Int32(r)); flush(control); nothing)
+                _local_address() = string(Sockets.getipaddr())
+                _receive_status(control) = Serialization.deserialize(control)
             end
             check(!isempty(message), "a setup failure that did not throw")
             check(Base.invokelatest(root_execute, () -> 11, context) == (isroot(context) ? 11 : nothing),
@@ -91,6 +93,30 @@ function exercise(context)
         # a timeout refused on one rank only
         message = failing(() -> nothing, quitter; status_timeout = r == quitter ? -1 : 0)
         r == quitter && check(occursin("zero (no limit) or positive", message), "an invalid timeout: $message")
+        # the root has no address to announce (getlocalip refused): agreed on before the broadcast
+        message = failing(() -> @eval(DistributedBridge,
+                                      _local_address() = throw(Base.IOError("getlocalip: operation not permitted", -1))), root)
+        isroot(context) && check(occursin("operation not permitted", message), "no address on the root: $message")
+        # the peers' connection attempts go to an address that never answers: each attempt ends at the deadline
+        started = time()
+        message = failing(() -> @eval(DistributedBridge, _local_address() = "10.255.255.1"), root)
+        check(time() - started < 30, "connection attempts that outlived their deadline ($(time() - started) s)")
+        if n > 2
+            # one peer stops reading the root's status (a large one: the root's work failed with a long message): at the
+            # deadline only its connection is closed; the healthy peers, which may have acknowledged already, get the
+            # cancellation (not a reset connection, which would abort the job), and every rank throws
+            stalled = n - 1 == root ? n - 2 : n - 1
+            r == stalled && @eval DistributedBridge _receive_status(control) = (sleep(8); Serialization.deserialize(control))
+            huge = repeat("x", 64 * 2^20)
+            message = try Base.invokelatest(root_execute, () -> error(huge), context; connect_timeout = 2); ""
+            catch e; sprint(showerror, e) end
+            r == stalled && @eval DistributedBridge _receive_status(control) = Serialization.deserialize(control)
+            expected = isroot(context) ? r"status write to peer \d+ did not finish within 2" :
+                       r == stalled ? r"lost the root's control connection" : r"the root cancelled the call"
+            check(occursin(expected, message), "a peer that stopped reading: $(first(message, 300))")
+            check(Base.invokelatest(root_execute, () -> 13, context) == (isroot(context) ? 13 : nothing),
+                  "a call after a stalled status write")
+        end
 
         # an events callback that throws on one rank, at every step (after PROCEED too): a warning, the call succeeds
         broken(kind, name; data...) = r == quitter && error("the diagnostics broke at $name")
