@@ -219,6 +219,8 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         @test local_pieces(pieces) == [1, 2, 3] && isempty(pieces.buffer) && pieces.datatype == DistributedBridge.MPI.DATATYPE_NULL
         @test send_pieces!(pieces, [Float16[1, 2], Float16[], Float16[1, 2, 3, 4, 5]]) === nothing
         @test_throws ArgumentError receive_piece!(pieces, 1)              # the root of a scatter receives nothing
+        @test_throws ArgumentError send_piece!(pieces, 1, Float16[1, 2])  # nor sends a piece it alone owns
+        @test_throws ArgumentError send_pieces!(pieces, Any[Float16[1, 2]])   # buffers in a Vector{Vector{T}}
         @test_throws ArgumentError PieceTransferPlan(context, Float64, [1], [0:1])
         @test_throws ArgumentError PieceTransferPlan(context, Float64, [1], [0:0]; direction = :both)
         @test_throws DimensionMismatch PieceTransferPlan(context, Float64, [1, 2], [0:0])
@@ -226,6 +228,7 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         # the segments summed on one rank: the contributions in the caller's order
         segments = SegmentReducePlan(context, Float64, [2, 3], [0:0, 0:0])
         @test reduce_segments(segments) == [1, 2] && local_pieces(segments) == [1, 2]
+        @test (@allocated local_pieces(segments)) == 0
         for round in 1:2, s in reduce_segments(segments)
             a = segment_accumulator!(segments, s)
             @test a == zeros(length(a))

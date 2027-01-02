@@ -6,7 +6,8 @@
 # once and one at a time, into the plan's buffer, a shared one and a destination) and the lanes gathered to the root;
 # the units' lanes summed along their owners, bitwise against the serial sum in rank and lane order. No allocation in an
 # execution after a warm-up; creations refused on every rank together (counts that do not match between two ranks, an
-# argument refused on one rank, owner ranges that move back); a plan created after them works.
+# argument refused on one rank, owner ranges that move back, another kind of plan on rank 0); a plan created after them
+# works.
 using DistributedBridge
 using Random
 
@@ -88,7 +89,7 @@ function exercise(context)
         function scatter_each(plan, got)
             for u in 1:units
                 if r == top
-                    send_piece!(plan, u, sources[u])
+                    unit_owners[u] == top:top || send_piece!(plan, u, sources[u])   # the root's own units do not move
                 elseif r in unit_owners[u]
                     receive_piece!(got[u], plan, u)
                 end
@@ -151,6 +152,8 @@ function exercise(context)
         check(reduce_segments(segments) == (r == top ? collect(1:units) : [u for u in 1:units if r in unit_owners[u]]),
               "the segments this rank walks")
         check(allocations(reduce_units) == 0, "segment reduce allocates")
+        check(local_pieces(segments) == [u for u in 1:units if r in unit_owners[u]] &&
+              allocations(() -> local_pieces(segments)) == 0, "the segments this rank owns")
         global cases += 1
     end
 
@@ -182,6 +185,19 @@ function exercise(context)
     if n > 1    # other lengths on rank 0: the digests differ
         check(refused(() -> PieceTransferPlan(context, Float64, r == 0 ? [1, 3] : [1, 2], [0:0, 0:n-1]), ArgumentError),
               "other lengths on rank 0")
+        # another kind of plan on rank 0: every creation compares the plan's digest before any collective of its own (the
+        # exchange plan's all-to-all of the counts), so the ranks fail together instead of waiting in different collectives
+        layout = CartesianLayout(context, (2n, 3))
+        others = (("a piece plan", () -> PieceTransferPlan(context, Float64, [1, 2], [0:0, 0:n-1])),
+                  ("a segment plan", () -> SegmentReducePlan(context, Float64, [1, 2], [0:0, 0:n-1])),
+                  ("a transfer plan", () -> TransferPlan(context, layout, Float64, (2, 2n, 3))),
+                  ("a halo plan", () -> HaloExchangePlan(context, layout, Float64, (2, 2n, 3))))
+        for (label, make) in others
+            check(refused(r == 0 ? () -> IrregularExchangePlan(context, Float64, self, self) : make, ArgumentError),
+                  "an exchange plan on rank 0 against $label elsewhere")
+            check(refused(r == 0 ? make : () -> IrregularExchangePlan(context, Float64, self, self), ArgumentError),
+                  "$label on rank 0 against exchange plans elsewhere")
+        end
     end
     # the refused creations took no tag: a plan created now works
     plan = IrregularExchangePlan(context, Int, self, self)

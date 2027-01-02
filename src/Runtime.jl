@@ -229,11 +229,21 @@ function with_rank_failure_abort(f, context::Context; label::AbstractString = "R
     end
 end
 
-# `count` consecutive MPI tags for a plan of the context, the same on every rank. Plans are created collectively, in the
-# same order on every rank: one reduction compares the first free tag and `descriptor` (a deterministic digest of
-# everything the plan's messages depend on: see _digest) across the ranks, so a rank that created other plans, or the
-# same plans in another order, makes the creation fail on every rank. The tags are taken only when every rank agrees.
+# `count` consecutive MPI tags for a plan of the context, the same on every rank: _agree_descriptor, then _take_tags!.
 function _reserve_tags!(context::Context, count::Integer, descriptor::UInt64)
+    base = _agree_descriptor(context, count, descriptor)
+    _take_tags!(context, count)
+    return base
+end
+
+# The first of the `count` tags a plan would take, once every rank agrees on it (collective; the tags are not taken).
+# Plans are created collectively, in the same order on every rank: one reduction compares the first free tag and
+# `descriptor` (a deterministic digest of everything the plan's messages depend on, its kind first: see _digest) across
+# the ranks, so a rank that created other plans, the same plans in another order, or another kind of plan, makes the
+# creation fail on every rank. Every plan's creation makes this reduction as its first after the argument check, before
+# any collective of its own, so ranks creating different kinds of plan meet in it and fail, rather than in
+# incompatible collectives. A plan takes its tags (_take_tags!) only after every check.
+function _agree_descriptor(context::Context, count::Integer, descriptor::UInt64)
     base = context.next_tag
     base + count - 1 <= _LAST_TAG || throw(ArgumentError("the context has no $count MPI tags left (it reserved $(base - 1))"))
     if context.parallel
@@ -243,9 +253,11 @@ function _reserve_tags!(context::Context, count::Integer, descriptor::UInt64)
             "ranks created different plans, or the same plans in another order: create the context's plans in the same " *
             "order, with the same arguments, on every rank"))
     end
-    context.next_tag += count
     return base
 end
+
+# takes the `count` tags _agree_descriptor agreed on (local: every rank takes them, after the same checks)
+_take_tags!(context::Context, count::Integer) = (context.next_tag += count; nothing)
 
 # FNV-1a over the bytes of the values: the same on every process (unlike `hash`, which hashes a Symbol by its address).
 # A vector of integers counts as its elements in order, then a separator of its own, so ([1, 2], 3) and ([1], 2, 3)

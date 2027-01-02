@@ -13,8 +13,11 @@ Pieces `p = 1, 2, …` of `lengths[p]` elements of type `T`, held by the ranks `
 [`send_pieces!`](@ref) (every piece at once, non-blocking) or [`send_piece!`](@ref) (one piece, blocking), and each other
 owner receives it with [`receive_piece!`](@ref). `direction = :gather` moves it from its owner (a piece of a gather has
 one) to the root: the owner sends it with `send_piece!`, the root receives it with `receive_piece!` (pieces the root owns
-do not move). Every rank calls these for its pieces in increasing order, the root for every piece that moves; the
-messages of one piece go to its owners in rank order.
+do not move). Every rank calls these for its pieces in increasing order, the root for every piece that moves (a piece
+only the root owns is not sent or received); the messages of one piece go to its owners in rank order. The plan checks
+the order before any message: a piece skipped, repeated or out of order aborts the job, since pieces of equal length
+would otherwise arrive in each other's place (they share the plan's tag). `send_pieces!` sends a whole round at once,
+so the root calls it only between rounds of `send_piece!`.
 
 `receive_piece!(plan, p)` receives into a buffer of the plan, of the largest piece this rank receives: `buffer`, a
 `Vector{T}` that several plans may share (each call finishes before it returns; the plan keeps the `Vector`, which its
@@ -32,6 +35,8 @@ struct PieceTransferPlan{T}
     lengths::Vector{Int}
     owners::Vector{UnitRange{Int}}
     pieces::Vector{Int}             # this rank's pieces
+    sequence::Vector{Int}           # the pieces this rank sends or receives, in the order it must
+    position::Base.RefValue{Int}    # the index in `sequence` of the next one
     buffer::Vector{T}               # receives a piece (lent or own)
     needed::Int                     # the elements `buffer` must hold on this rank
     requests::Vector{MPI.Request}   # the root of a scatter: one per message of send_pieces!
@@ -56,7 +61,9 @@ function PieceTransferPlan(context::Context, T, lengths, owners; direction = :sc
     descriptor = _digest("pieces", String(direction), string(T), sizeof(T), n, top, L, first.(O), last.(O))
     tag = _reserve_tags!(context, 1, descriptor)
     sent = direction === :scatter && me == top ? sum(o -> count(!=(top), o), O; init = 0) : 0
-    return PieceTransferPlan{T}(context, direction, L, O, [p for p in eachindex(O) if me in O[p]],
+    mine = [p for p in eachindex(O) if me in O[p]]
+    sequence = me == top ? [p for p in eachindex(O) if O[p] != top:top] : mine
+    return PieceTransferPlan{T}(context, direction, L, O, mine, sequence, Ref(1),
                                 buffer === nothing ? Vector{T}(undef, needed) : buffer, needed,
                                 [MPI.Request() for _ in 1:sent], messages ? MPI.Datatype(T) : MPI.DATATYPE_NULL, tag)
 end
@@ -89,20 +96,29 @@ local_pieces(plan::PieceTransferPlan) = plan.pieces
     send_pieces!(plan, buffers) -> nothing
 
 The root of a scatter sends every piece to each of its owners but itself, all the messages at once (non-blocking), and
-waits for them: piece `p` from the start of `buffers[p]` (a dense vector of at least `lengths[p]` elements; only the
-pieces with another owner are read).
+waits for them: piece `p` from the start of `buffers[p]`. `buffers` is a `Vector{Vector{T}}`, which holds its vectors
+(so they live until the sends complete); only the pieces with another owner are read, and each must be assigned and hold
+at least `lengths[p]` elements. Every one is checked before the first message, and a missing or short one aborts the
+job. A whole round: the root calls it only between rounds of [`send_piece!`](@ref).
 """
-function send_pieces!(plan::PieceTransferPlan, buffers::AbstractVector)
+function send_pieces!(plan::PieceTransferPlan{T}, buffers) where T
     context = plan.context
     _piece_role(plan, isroot(context) && plan.direction === :scatter, "only the root of a scatter sends every piece")
+    plan.position[] == 1 || _piece_fail(ArgumentError(
+        "send_pieces! in the middle of a round of send_piece! (next piece $(plan.sequence[plan.position[]]))"), context)
+    buffers isa Vector{Vector{T}} ||
+        _piece_fail(ArgumentError("the buffers must be a Vector{Vector{$T}}, not a $(typeof(buffers))"), context)
+    for p in plan.sequence
+        p <= length(buffers) && isassigned(buffers, p) ||
+            _piece_fail(ArgumentError("no buffer for piece $p among the $(length(buffers))"), context)
+        _check_piece(buffers[p], p, plan, "piece")
+    end
     nranks(context) == 1 && return nothing
     comm, top = _comm(context), root(context)
     k = 0
     GC.@preserve buffers begin                  # the vectors it holds stay alive until the sends complete
-        for p in eachindex(plan.owners)
-            plan.owners[p] == top:top && continue
+        for p in plan.sequence
             data = buffers[p]
-            _check_piece(data, p, plan, "piece")
             for q in plan.owners[p]
                 q == top && continue
                 k += 1
@@ -128,12 +144,14 @@ function send_piece!(plan::PieceTransferPlan, p::Integer, values)
     top, me = root(context), rank(context)
     if plan.direction === :scatter
         _piece_role(plan, me == top, "only the root sends the pieces of a scatter")
+        _check_order(plan, p)
         _check_piece(values, p, plan, "piece")
         for q in plan.owners[p]
             q == top || _send!(values, plan.lengths[p], plan.datatype, q, plan.tag, _comm(context))
         end
     else
         _piece_role(plan, me in plan.owners[p] && me != top, "only the owner of a piece of a gather, not the root, sends it")
+        _check_order(plan, p)
         _check_piece(values, p, plan, "piece")
         _send!(values, plan.lengths[p], plan.datatype, top, plan.tag, _comm(context))
     end
@@ -166,6 +184,7 @@ function _receive_piece!(destination, plan::PieceTransferPlan, p::Integer, own::
         _piece_role(plan, me == top && first(plan.owners[p]) != top, "only the root receives a piece of a gather from its owner")
         first(plan.owners[p])
     end
+    _check_order(plan, p)
     if own
         length(plan.buffer) >= max(plan.needed, plan.lengths[p]) || _piece_fail(DimensionMismatch(
             "the plan's buffer shrank to $(length(plan.buffer)) of $(plan.needed) elements"), context)
@@ -178,6 +197,16 @@ end
 
 _check_piece_index(plan::PieceTransferPlan, p) = 1 <= p <= length(plan.lengths) ||
     _piece_fail(ArgumentError("piece $p of a plan of $(length(plan.lengths))"), plan.context)
+
+# p must be the next piece this rank sends or receives; then the one after it is (the first again after the last)
+function _check_order(plan::PieceTransferPlan, p)
+    k = plan.position[]
+    k <= length(plan.sequence) && plan.sequence[k] == p || _piece_fail(ArgumentError(
+        "rank $(rank(plan.context)): piece $p out of order; the next is " *
+        (k <= length(plan.sequence) ? string(plan.sequence[k]) : "none")), plan.context)
+    plan.position[] = k == length(plan.sequence) ? 1 : k + 1
+    return nothing
+end
 
 _piece_role(plan::PieceTransferPlan, allowed::Bool, message) =
     allowed || _piece_fail(ArgumentError("rank $(rank(plan.context)): $message"), plan.context)
@@ -232,6 +261,7 @@ struct SegmentReducePlan{T}
     lengths::Vector{Int}
     owners::Vector{UnitRange{Int}}
     segments::Vector{Int}           # the segments this rank takes part in
+    owned::Vector{Int}              # those it owns
     accumulator::Vector{T}
     buffer::Vector{T}               # the root's received totals (lent or own)
     needed::Int                     # the elements `buffer` must hold on this rank
@@ -259,12 +289,12 @@ function SegmentReducePlan(context::Context, T, lengths, owners; buffer = nothin
     messages = n > 1 && any(o -> o != top:top, O)
     tag = _reserve_tags!(context, 1, _digest("segments", string(T), sizeof(T), n, top, L, first.(O), last.(O)))
     segments = [s for s in eachindex(O) if me in O[s] || me == top]
-    return SegmentReducePlan{T}(context, L, O, segments, Vector{T}(undef, accumulator),
+    return SegmentReducePlan{T}(context, L, O, segments, [s for s in segments if me in O[s]], Vector{T}(undef, accumulator),
                                 buffer === nothing ? Vector{T}(undef, needed) : buffer, needed, Ref(1), Ref(false),
                                 messages ? MPI.Datatype(T) : MPI.DATATYPE_NULL, tag)
 end
 
-local_pieces(plan::SegmentReducePlan) = [s for s in plan.segments if rank(plan.context) in plan.owners[s]]
+local_pieces(plan::SegmentReducePlan) = plan.owned
 
 """The segments this rank takes part in, in the order it walks them: those it owns, and every segment on the root."""
 reduce_segments(plan::SegmentReducePlan) = plan.segments

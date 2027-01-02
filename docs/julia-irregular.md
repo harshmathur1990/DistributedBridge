@@ -40,7 +40,7 @@ goes back to the rank it came from, where it overwrites the send buffer. Summed 
 ```julia
 plan = PieceTransferPlan(context, Float64, lengths, owners; direction = :scatter, buffer = shared)
 if isroot(context)
-    send_pieces!(plan, packed)                 # packed[p]: piece p, for every piece with another owner
+    send_pieces!(plan, packed)                 # a Vector{Vector{T}}: packed[p] for every piece with another owner
 else
     for p in local_pieces(plan)
         unpack!(receive_piece!(plan, p), p)    # into the plan's (or the shared) buffer
@@ -55,8 +55,12 @@ the piece's owners in rank order). The other owners receive with `receive_piece!
 with `receive_piece!(destination, plan, p)`. In a gather (`direction = :gather`), each piece has one owner, which sends
 it to the root with `send_piece!`; the root receives it with `receive_piece!`. Pieces the root owns never move.
 
-Every rank walks its pieces in increasing order, and the root walks every piece that moves. The plan's buffer holds the
-largest piece this rank receives. `buffer` lends a `Vector{T}` that several plans can share, so that one piece-sized
+Every rank walks its pieces in increasing order, and the root walks every piece that moves; a piece only the root owns
+is neither sent nor received. The plan checks that order before any message: a piece skipped, repeated or out of order
+aborts the job, because pieces of equal length share the plan's tag and would otherwise arrive in each other's place.
+`send_pieces!` sends a whole round, so the root calls it only between rounds of `send_piece!`. Its buffers come in a
+`Vector{Vector{T}}`, which holds them alive until the sends complete, and every buffer it will read is checked (assigned,
+long enough) before the first message. The plan's buffer holds the largest piece this rank receives. `buffer` lends a `Vector{T}` that several plans can share, so that one piece-sized
 buffer serves them all, as FFNOML's spherical views had one.
 
 ## Ordered segment reduction
@@ -89,8 +93,10 @@ accumulator; otherwise it is received into `buffer` (shared, or the plan's own).
 ## Creation, failures and tags
 
 Creating any of these plans is collective, as for a [`TransferPlan`](julia-transfers.md). Every rank creates the same
-plans in the same order, and each plan reserves its own MPI tag. The ranks compare a digest of the plan (element type,
-lengths, owners, root and direction). Irregular counts differ between ranks, so those are compared pairwise instead.
+plans in the same order, and each plan reserves its own MPI tag once every check has passed. The ranks compare a digest
+of the plan (its kind, element type, lengths, owners, root and direction) before any collective of the plan's own, so
+ranks that create different kinds of plan fail together instead of waiting in incompatible collectives. Irregular
+counts differ between ranks, so those are compared pairwise afterwards, with one all-to-all.
 An argument refused on one rank, or a plan that differs between ranks, fails the creation on every rank. The exception
 is `DimensionMismatch` if some rank's problem is one, else `ArgumentError`, and the failed creation takes no tag.
 
@@ -118,8 +124,9 @@ The serial suite covers:
 - **Segment reduction:** each unit's lanes are summed along their owners, bitwise against the serial sum in rank and
   lane order.
 - **Allocations:** no allocation after a warm-up.
-- **Refusals:** mismatched counts, arguments refused on the last rank, owner ranges that move back, and other lengths
-  on rank 0.
+- **Refusals:** mismatched counts, arguments refused on the last rank, owner ranges that move back, other lengths on
+  rank 0, and an exchange plan on rank 0 against each other kind of plan elsewhere (and the reverse).
 
-`pieces_invalid.jl` sends a gathered piece that is too short, and takes a segment step out of order, on the last rank.
-The abort must end the job, not leave it to the timeout.
+`pieces_invalid.jl` aborts the job from the last rank for a gathered piece that is too short, a segment step out of
+order, and scattered pieces of equal length received out of order, repeated or skipped; and from the root for a batched
+scatter without a buffer for every piece. The abort must end the job, not leave it to the timeout.

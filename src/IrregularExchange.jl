@@ -20,8 +20,9 @@ overwrites the send buffer it was sent from. `⟨exchange(x), y⟩ = ⟨x, excha
 `x` the send buffers and `y` the receive buffers (the rank's own counted once).
 
 Creating a plan is collective: every rank creates the same plans in the same order, each with its own counts (each
-plan reserves its own MPI tag). An argument refused on one rank, or counts that do not match between two ranks, fail
-the creation on every rank with the same kind of exception (`DimensionMismatch` for mismatched counts, else
+plan reserves its own MPI tag, after every check). The ranks compare a digest of the plan first (its kind, element type
+and rank count), so ranks creating different plans fail together rather than wait in each other's collectives. An
+argument refused on one rank, or counts that do not match between two ranks, fail the creation on every rank with the same kind of exception (`DimensionMismatch` for mismatched counts, else
 `ArgumentError`). Executions are collective too, and allocate nothing.
 """
 struct IrregularExchangePlan{T}
@@ -69,6 +70,9 @@ end
 
 function _irregular_plan(context::Context, ::Type{T}, send_counts::Vector{Int}, receive_counts::Vector{Int}) where T
     n, me = nranks(context), rank(context)
+    # the descriptor first, as every plan compares it: a rank creating another kind of plan fails here, before the
+    # all-to-all of the counts, which that plan would not enter
+    tag = _agree_descriptor(context, 1, _digest("irregular", string(T), sizeof(T), n))
     problem = nothing
     if n > 1
         # what every rank sends this one, against what this one expects
@@ -84,7 +88,7 @@ function _irregular_plan(context::Context, ::Type{T}, send_counts::Vector{Int}, 
     receive_offsets = cumsum([0; others[1:end-1]])
     messages = any(q -> q != me && (send_counts[q+1] > 0 || receive_counts[q+1] > 0), 0:n-1)
     datatype = messages ? MPI.Datatype(T) : MPI.DATATYPE_NULL
-    tag = _reserve_tags!(context, 1, _digest("irregular", string(T), sizeof(T), n))
+    _take_tags!(context, 1)                              # every check passed
     requests = n > 1 ? [MPI.Request() for _ in 1:2n] : MPI.Request[]
     return IrregularExchangePlan{T}(context, send_counts, receive_counts, send_offsets, receive_offsets,
                                     Vector{T}(undef, sum(send_counts)), Vector{T}(undef, sum(others)), requests,
