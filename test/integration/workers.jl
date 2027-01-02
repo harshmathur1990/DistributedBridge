@@ -22,6 +22,14 @@ command = ranks == 1 ? `$python $fixture` :
 launch(; env = environment) = launch_worker(command; host = "127.0.0.1", directory, name = "fixture", timeout = 120,
                                             environment = env)
 
+# an array indexed from 0 along every dimension (only its axes matter: the client refuses it before reading it)
+struct ZeroBased{T,N} <: AbstractArray{T,N}
+    a::Array{T,N}
+end
+Base.size(z::ZeroBased) = size(z.a)
+Base.axes(z::ZeroBased) = map(n -> Base.IdentityUnitRange(0:n-1), size(z.a))
+Base.getindex(z::ZeroBased{T,N}, i::Vararg{Int,N}) where {T,N} = z.a[(i .+ 1)...]
+
 @testset "worker integration, $ranks rank(s)" begin
     w = launch()
     @test worker_ranks(w) == ranks && isopen(w)
@@ -94,6 +102,22 @@ launch(; env = environment) = launch_worker(command; host = "127.0.0.1", directo
 
     @test isempty(close(w)) && !isopen(w) && !process_running(w.process)
     @test isempty(close(w))                                # a second close does nothing
+
+    # arrays with other indices than 1:n are refused before anything is sent (their elements are copied by linear index)
+    w = launch()
+    @test_throws ArgumentError execute!((y = y,), w, :scale, (x = ZeroBased(x),); metadata = (factor = 1.0,))
+    @test_throws ArgumentError execute!((y = ZeroBased(y),), w, :scale, (x = x,); metadata = (factor = 1.0,))
+    strided = reshape(view(vec(x), 1:60), 3, 5, 4)               # not dense, indexed from 1: sent through the chunk
+    execute!((y = y,), w, :scale, (x = strided,); metadata = (factor = 2.0,))
+    @test y == 2 .* x && isopen(w)
+    # a close while another task's request runs without a timeout: the request is cancelled at close's deadline
+    running = @async try execute!(NamedTuple(), w, :wait, NamedTuple(); metadata = (seconds = 60.0,)); nothing
+    catch err; err end
+    sleep(2)
+    started = time()
+    problems = close(w; timeout = 3)
+    @test any(p -> occursin("cancelled", p), problems) && time() - started < 25 && !process_running(w.process)
+    @test fetch(running) !== nothing && !isopen(w)
 
     # a request not answered in time closes the connection; the worker is then stopped
     w = launch()

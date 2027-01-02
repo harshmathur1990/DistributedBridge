@@ -388,6 +388,14 @@ function execute!(outputs::NamedTuple, w::WorkerClient, operation::Symbol, input
             "the worker has no operation $operation; it has $(join(sort!(collect(keys(w.operations))), ", "))"))
         reuse_inputs && inputs_name === nothing && throw(ArgumentError("reuse_inputs needs inputs_name"))
         sent = _sent_inputs(op, inputs, reuse_inputs)
+        # the payloads are copied by linear index from 1: arrays with other indices are refused before anything is sent
+        for (_, x) in sent
+            Base.require_one_based_indexing(x)
+        end
+        for (name, o) in pairs(outputs)
+            o isa AbstractArray || throw(ArgumentError("the output $name must be an array, not $(summary(o))"))
+            Base.require_one_based_indexing(o)
+        end
         full = inputs_name === nothing ? metadata : merge(metadata, (inputs = String(inputs_name),))
         w.next_id += 1
         fired = Ref(false)
@@ -507,13 +515,21 @@ end
 
 Asks the worker to stop (SHUTDOWN, answered BYE), closes the connection, and waits for the worker's process (if this
 client started it); `timeout` seconds bound both the answer and the wait, after which the process is terminated, and
-killed 10 s later. Returns the problems met
+killed 10 s later. A request still running in another task when `close` is called is given until the same deadline to
+finish; then it is cancelled (the connection is closed, and that request throws), and the worker is stopped. Returns the problems met
 (empty when the worker stopped as asked); never throws. Safe to call more than once.
 """
 function Base.close(w::WorkerClient; timeout::Real = 60)
     problems = String[]
     deadline = time() + timeout
-    lock(w.lock) do
+    if !_lock_before(w.lock, deadline)
+        # another task's request holds the client: cancel it, which makes it fail at once and release the lock
+        push!(problems, "a request was still running after $timeout s and was cancelled")
+        w.open = false
+        isopen(w.socket) && close(w.socket)
+        lock(w.lock)
+    end
+    try
         if w.open
             w.open = false
             try
@@ -535,8 +551,19 @@ function Base.close(w::WorkerClient; timeout::Real = 60)
         if w.log !== nothing
             close(w.log); w.log = nothing
         end
+    finally
+        unlock(w.lock)
     end
     return problems
+end
+
+# takes `l` if it is free before `deadline` (time()), polling; false if it is still held then
+function _lock_before(l::ReentrantLock, deadline::Float64)
+    while !trylock(l)
+        time() >= deadline && return false
+        sleep(0.05)
+    end
+    return true
 end
 
 # waits for the process, then terminates it, then kills it; a message when it had to be stopped

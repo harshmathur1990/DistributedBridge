@@ -16,6 +16,10 @@ class Refused(Exception):
     """Raised by an operation's validation: the request is refused with this message (an ERROR frame, not fatal)."""
 
 
+class HandshakeRefused(P.ProtocolError):
+    """A handshake the worker refused: the client has already been sent the error frame that says why."""
+
+
 class ArraySpec:
     """An input or output array of an operation: its name, dtype (a name: "float32", …), number of dimensions, the
     dimension (1-based) a multi-rank worker splits it along (None: the array stays on rank 0), whether an input may be
@@ -165,7 +169,7 @@ class Server:
             problem = f"no common protocol version: the client speaks {low}-{high}, this worker {P.MIN_VERSION}-{P.VERSION}"
         if problem:
             P.write_frame(stream, P.error_frame(0, "handshake", problem, fatal=True))
-            raise P.ProtocolError(problem)
+            raise HandshakeRefused(problem)
         metadata = {"world": self.ranks.world}
         for name, op in sorted(self.operations.items()):
             metadata[f"op.{name}.inputs"] = ",".join(a.contract() for a in op.inputs)
@@ -216,7 +220,8 @@ class Server:
                 self._run(name, flags, request_id, metadata, arrays, stream, reader)
                 request_id = 0
         except Exception as exception:
-            if rank0 and stream is not None:
+            # one error frame per failure: a refused handshake has sent its own
+            if rank0 and stream is not None and not isinstance(exception, HandshakeRefused):
                 try:
                     P.write_frame(stream, P.error_frame(request_id, type(exception).__name__, str(exception),
                                                         fatal=True))

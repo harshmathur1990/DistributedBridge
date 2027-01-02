@@ -16,7 +16,8 @@ and Python packages are released together with the same version number.
   worker of several ranks (`TorchRanks`) broadcasts each request on a gloo group, scatters the inputs and gathers the
   outputs along their axes; a fatal error ends the failing rank at once (only a coordinated end waits for every rank).
   Reused inputs are kept with their dtype, global shape and axis, and a reuse that declares them otherwise is refused.
-  The client's deadlines bound the connection, the handshake and the shutdown. Tested on one process and on three gloo
+  The client's deadlines bound the connection, the handshake and the shutdown; a close cancels a request still running
+  in another task at its deadline; arrays must be indexed from 1. Tested on one process and on three gloo
   ranks from Julia (the regression's new `integration` part, with workers that never answer) and from Python.
 - Documentation: the published pages describe the library on its own terms, without reference to the application it
   was extracted from; the design notes (the extraction audit and the roadmap) stay in `docs/design/` but are no longer

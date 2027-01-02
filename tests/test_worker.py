@@ -199,6 +199,7 @@ class WorkerTest(unittest.TestCase):
                 client = Client(self.start({}), token=token, versions=versions)
                 self.assertEqual((client.ready.kind, client.ready.flags & P.FATAL), (P.ERROR, P.FATAL))
                 self.assertIn(needle, client.ready.metadata["message"])
+                self.assertIsNone(client.reader.head())     # one error frame, then the connection closes
                 client.close()
                 self.finish()
                 self.assertIsInstance(self.outcome.get("error"), P.ProtocolError)

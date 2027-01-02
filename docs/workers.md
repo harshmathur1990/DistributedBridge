@@ -67,7 +67,8 @@ them, and the client checks each request against them before it sends anything.
   its array as it was).
 
 Arrays cross in column-major order: a Julia array and the numpy array the operation sees have the same shape and the
-same index order. Requests are one at a time; calls from several tasks are serialized.
+same index order. Every input and output array must be indexed from 1 (an offset array is refused before anything is
+sent). Requests are one at a time; calls from several tasks are serialized.
 
 **Reused inputs.** A request with `inputs_name = "set"` lets the worker keep its `reusable` inputs under that name. A
 later request with `reuse_inputs = true` and the same name leaves them out, and the operation receives the very same
@@ -104,7 +105,9 @@ connects to a worker started some other way (for example by a batch script on GP
 
 `close(worker; timeout)` sends a shutdown, which the worker acknowledges before every rank leaves; then it waits for
 the worker's process. `timeout` seconds bound both the acknowledgment and the wait (a worker that never acknowledges
-does not hold the client); then the process is terminated, and killed 10 s later. It returns the problems it met,
+does not hold the client); then the process is terminated, and killed 10 s later. A request still running in another
+task gets until the same deadline to finish; then `close` cancels it (it closes the connection, and that request throws)
+and stops the worker. It returns the problems it met,
 and never throws. A worker whose client closes the connection between requests stops too.
 
 `worker_memory(worker)` returns every rank's memory (on a GPU rank: peak allocated since the last call, reserved, the
