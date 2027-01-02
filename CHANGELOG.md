@@ -5,6 +5,25 @@ and Python packages are released together with the same version number.
 
 ## Unreleased
 
+- Julia: plans for data outside a Cartesian layout, with the same collective creation, digests, refusals and one MPI tag
+  per plan as the other plans, and no allocation per execution:
+  - `IrregularExchangePlan`: a sparse all-to-all of per-rank counts through the plan's send and receive buffers
+    (`send_buffer`, `receive_buffer`, `exchange!`), with its adjoint `exchange_adjoint!`. Counts are checked pairwise
+    at creation, and a rank's own buffer is read where it was written.
+  - `PieceTransferPlan`: pieces of variable length held by ranges of ranks, scattered from the root (`send_pieces!` all
+    at once, or `send_piece!` one at a time) or gathered to it (`send_piece!`, `receive_piece!`), one piece per call, into
+    a buffer several plans can share.
+  - `SegmentReducePlan` (`reduce_segments`, `segment_accumulator!`, `ordered_segment_reduce!`): each segment summed
+    along its contiguous owners in rank order and delivered to the root, bitwise reproducible.
+
+  Every plan compares its digest (kind first) before any collective of its own, and takes its tag only after every
+  check, so ranks creating different kinds of plan fail together. Piece transfers check each rank's order (a piece
+  skipped, repeated or out of order aborts the job, as equal lengths would swap silently) and every buffer of a batched
+  scatter before the first message; its buffers come in a `Vector{Vector{T}}`. A segment plan's element type needs a `zero`
+  (checked at creation), and a piece plan's direction is compared by identity, so neither fails on one rank alone. A call that breaks a piece or segment
+  plan aborts the job. Tested on 1-4 ranks, with the root at rank 0 and at the
+  last rank: received values against their senders, the adjoint against the transpose, the dot-product identity, and
+  the sums bitwise against the serial order.
 - Julia: `HaloExchangePlan` with `exchange_halos!` and its adjoint `exchange_halos_adjoint!`: each rank's block of a
   `CartesianLayout` padded by `width = (wx, wy)` (0 for a halo along one dimension) from its neighbours, the x stage then
   the y stage across the padded x extent (corners through the y stage), the adjoint in reverse; open edges `:replicate`

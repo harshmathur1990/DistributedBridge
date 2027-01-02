@@ -33,6 +33,7 @@ nav:
       - Context, collectives and layouts: julia-context.md
       - Scatter and gather plans: julia-transfers.md
       - Halo exchange plans: julia-halos.md
+      - Irregular exchanges and pieces: julia-irregular.md
   - Python:
       - Slab scatter and gather: python-slabs.md
   - Testing and validation: testing.md

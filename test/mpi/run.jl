@@ -18,7 +18,11 @@ mpiexec = MPI.mpiexec()
 # closed off the thread that initialized MPI; transfers, scatter and gather plans (transfers_shrunk: a shrunk shared
 # buffer aborts the job; transfers_invalid: a wrong-sized global array on the root, or local array on the last rank,
 # aborts the job from that rank, in a scatter and in a gather); halos, halo exchange plans and their adjoints
-# (halos_invalid: a wrong-sized padded block on the last rank aborts the job, forward and adjoint). Every worker gets the requested rank count as its first argument and runs with 2 Julia threads.
+# (halos_invalid: a wrong-sized padded block on the last rank aborts the job, forward and adjoint); irregular, irregular
+# exchanges, piece transfers and segment reductions with the root at rank 0 and at the last rank (pieces_invalid: a
+# gathered piece too short, a segment step out of order, or pieces received out of order, repeated or skipped, on the
+# last rank, or a batched scatter without every buffer on the root, aborts the job). Every worker gets the
+# requested rank count as its first argument and runs with 2 Julia threads.
 cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
          ("stall.jl", 2, :timeout, "STALL_REACHED", 60, String[], nothing),
          ("failure.jl", 2, :failed, "FAILURE_INJECTED", timeout, String[], nothing),
@@ -42,7 +46,11 @@ cases = [[("smoke.jl", r, :ok, "SMOKE_OK ranks=$r", timeout, String[], nothing) 
            "INVALID_NOT_ABORTED") for w in ("global", "local") for o in ("scatter", "gather")]...,
          [("halos.jl", r, :ok, "HALOS_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
          [("halos_invalid.jl", 3, :failed, "HALO_PLAN_FAILURE rank=2 of 3", 120, [o], "INVALID_NOT_ABORTED")
-          for o in ("forward", "adjoint")]...]
+          for o in ("forward", "adjoint")]...,
+         [("irregular.jl", r, :ok, "IRREGULAR_OK ranks=$r", timeout, String[], nothing) for r in 1:4]...,
+         [("pieces_invalid.jl", 3, :failed, "PIECE_PLAN_FAILURE rank=2 of 3", 120, [o], "INVALID_NOT_ABORTED")
+          for o in ("piece", "order", "reorder", "repeat", "skip")]...,
+         ("pieces_invalid.jl", 3, :failed, "PIECE_PLAN_FAILURE rank=0 of 3", 120, ["missing"], "INVALID_NOT_ABORTED")]
 
 failed = 0
 for (worker, ranks, expected, marker, limit, extra, forbidden) in cases
