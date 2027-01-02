@@ -15,6 +15,7 @@ _send_rank(control, r) = (write(control, Int32(r)); flush(control); nothing)
 _receive_rank(socket) = Int(read(socket, Int32))
 _receive_status(control) = Serialization.deserialize(control)
 _local_address() = string(Sockets.getipaddr())
+_lookup(host) = Sockets.getaddrinfo(host)
 
 """How long a peer waits for the root's PROCEED or CANCEL after acknowledging its status [s; 0: no limit]. The root sends
 one as soon as every acknowledgement has arrived or its wait for them (`connect_timeout`) has ended; with no connect
@@ -109,20 +110,43 @@ function _accept_peers!(peers, server, context::Context, connect_timeout, events
     return peers
 end
 
-# A peer's connection to the root, retried until the connect timeout (0: no limit). The deadline is absolute: an attempt
-# still pending when it passes (a listener whose backlog is full) has its socket closed, which ends it.
+# The address of `host` (an IP address as it is; a name resolved within `deadline`, an absolute time: the resolver runs
+# in a task of its own, left behind if it outlasts the deadline)
+function _resolve(host::AbstractString, deadline::Float64)
+    address = try Sockets.parseip(host) catch; nothing end
+    address === nothing || return address
+    lookup = @async _lookup(host)
+    isfinite(deadline) && timedwait(() -> istaskdone(lookup), max(deadline - time(), 0.001); pollint = 0.01) !== :ok &&
+        error("resolving $host took longer than the deadline")
+    return fetch(lookup)
+end
+
+_close_quietly(socket) = try close(socket) catch end      # a socket whose connection has not started cannot be closed
+
+# A peer's connection to the root, retried until the connect timeout (0: no limit). The deadline is absolute: the root's
+# host is resolved within it, an attempt still pending when it passes (a listener whose backlog is full) has its
+# socket closed, which ends it, and a connection made after it is refused.
 function _connect_root(endpoint, connect_timeout)
     deadline = connect_timeout > 0 ? time() + connect_timeout : Inf
+    expired() = error("timed out after $connect_timeout s connecting to the root's control at " *
+                      "$(endpoint[1]):$(endpoint[2])")
+    address = try
+        _resolve(endpoint[1], deadline)
+    catch exception
+        time() >= deadline ? expired() : rethrow()
+    end
     attempts = 0
     while true
         attempts += 1
+        time() >= deadline && expired()
         socket = Sockets.TCPSocket()
-        timer = isfinite(deadline) ? Timer(_ -> isopen(socket) && close(socket), max(deadline - time(), 0.001)) : nothing
+        timer = isfinite(deadline) ? Timer(_ -> _close_quietly(socket), max(deadline - time(), 0.001)) : nothing
         try
-            Sockets.connect(socket, endpoint[1], endpoint[2])
+            Sockets.connect(socket, address, endpoint[2])
+            time() < deadline || (_close_quietly(socket); expired())
             return socket, attempts
         catch exception
-            isopen(socket) && close(socket)
+            _close_quietly(socket)
             time() >= deadline && error("timed out after $connect_timeout s connecting to the root's control at " *
                                         "$(endpoint[1]):$(endpoint[2]); attempts=$attempts")
             sleep(0.05)

@@ -61,13 +61,14 @@ function exercise(context)
         # its connections closed, and the next call works. `on` redefines one of the library's steps on one rank.
         function failing(setup, on; kwargs...)
             r == on && setup()
-            message = try Base.invokelatest(root_execute, () -> :done, context; connect_timeout = 2, kwargs...); ""
+            message = try Base.invokelatest(root_execute, () -> :done, context; merge((connect_timeout = 2,), kwargs)...); ""
             catch e; sprint(showerror, e) end
             r == on && @eval DistributedBridge begin          # the library's definitions again
                 _listen() = Sockets.listen(Sockets.ip"0.0.0.0", 0)
                 _send_rank(control, r) = (write(control, Int32(r)); flush(control); nothing)
                 _local_address() = string(Sockets.getipaddr())
                 _receive_status(control) = Serialization.deserialize(control)
+                _lookup(host) = Sockets.getaddrinfo(host)
             end
             check(!isempty(message), "a setup failure that did not throw")
             check(Base.invokelatest(root_execute, () -> 11, context) == (isroot(context) ? 11 : nothing),
@@ -97,6 +98,13 @@ function exercise(context)
         message = failing(() -> @eval(DistributedBridge,
                                       _local_address() = throw(Base.IOError("getlocalip: operation not permitted", -1))), root)
         isroot(context) && check(occursin("operation not permitted", message), "no address on the root: $message")
+        # the root announced by name, and one peer's resolver takes longer than the connect timeout: the resolution is
+        # bounded too, and the call fails on every rank well before the resolver returns
+        started = time()
+        message = failing(() -> @eval(DistributedBridge, _lookup(host) = (sleep(5); Sockets.getaddrinfo(host))), quitter;
+                          host = gethostname(), connect_timeout = 1)
+        check(time() - started < 4.5, "a resolution that outlived its deadline ($(time() - started) s)")
+        r == quitter && check(occursin("timed out after 1 s connecting", message), "a slow resolver: $message")
         # the peers' connection attempts go to an address that never answers: each attempt ends at the deadline
         started = time()
         message = failing(() -> @eval(DistributedBridge, _local_address() = "10.255.255.1"), root)

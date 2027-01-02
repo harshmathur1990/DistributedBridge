@@ -538,7 +538,7 @@ function Base.close(w::WorkerClient; timeout::Real = 60)
         # another task's request holds the client: cancel it, which makes it fail at once and release the lock
         push!(problems, "a request was still running after $timeout s and was cancelled")
         w.open = false
-        isopen(w.socket) && close(w.socket)
+        _sever(w.socket)                # also when that request is blocked writing to a worker that stopped reading
         lock(w.lock)
     end
     try
