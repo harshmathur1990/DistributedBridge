@@ -58,6 +58,9 @@ class Operation:
             raise ValueError(f"array names repeated in {names}")
         if any(a.optional for a in self.inputs) or any(a.reusable for a in self.outputs):
             raise ValueError("inputs cannot be optional, outputs cannot be reusable")
+        # an output split over the ranks is gathered to the length the split inputs have along their axes
+        if any(a.axis is not None for a in self.outputs) and all(a.axis is None for a in self.inputs):
+            raise ValueError("outputs split over the ranks need an input split over them")
 
 
 class SingleRank:
@@ -173,10 +176,13 @@ class Server:
 
     def serve(self, listener=None):
         """The handshake (rank 0, on a connection accepted from `listener`) and the request loop (every rank). Returns
-        after a shutdown or when the client closed the connection between requests; raises after a fatal error (rank 0
-        has sent a FATAL error frame when it could)."""
+        after a shutdown or when the client closed the connection between requests, once every rank has left the loop
+        (`ranks.finish`). Raises after a fatal error at once, without waiting for the other ranks (which may be waiting
+        in a collective this rank will never join: the launcher ends them when this process exits); rank 0 has sent a
+        FATAL error frame, for the request being served, when it could."""
         rank0 = self.ranks.rank == 0
         stream = reader = None
+        request_id = 0
         try:
             if rank0:
                 stream, address = listener.accept()
@@ -208,17 +214,20 @@ class Server:
                         P.write_frame(stream, P.error_frame(request_id, *problem))
                     continue
                 self._run(name, flags, request_id, metadata, arrays, stream, reader)
+                request_id = 0
         except Exception as exception:
             if rank0 and stream is not None:
                 try:
-                    P.write_frame(stream, P.error_frame(0, type(exception).__name__, str(exception), fatal=True))
+                    P.write_frame(stream, P.error_frame(request_id, type(exception).__name__, str(exception),
+                                                        fatal=True))
                 except OSError:
                     pass
             raise
         finally:
             if stream is not None:
                 stream.close()
-            self.ranks.finish()
+        # every rank left the loop on the same broadcast (a shutdown, or the connection closed between requests)
+        self.ranks.finish()
 
     def _check(self, name, flags, metadata, arrays):
         """(error class, message) if the request is refused, else None: the same on every rank."""
@@ -250,9 +259,14 @@ class Server:
                 return ("reuse", f"{name}: no inputs kept under {handle!r}")
             for spec in op.inputs:
                 if spec.reusable:
-                    if spec.name not in held["shapes"]:
+                    kept = held["kept"].get(spec.name)
+                    if kept is None:
                         return ("reuse", f"{name}: {handle!r} holds no {spec.name!r}")
-                    shapes[spec.name] = held["shapes"][spec.name]
+                    code, dims, axis = kept
+                    if code != spec.code or len(dims) != spec.ndims or axis != spec.axis:
+                        return ("reuse", f"{name}: {handle!r} holds {spec.name!r} as {P.DTYPE_NAMES[code]} of "
+                                         f"{len(dims)} dimensions split along {axis}, not {spec.contract()}")
+                    shapes[spec.name] = dims
         split = {shapes[a.name][a.axis - 1] for a in op.inputs if a.axis is not None and a.name in shapes}
         if self.ranks.world > 1 and len(split) > 1:
             return ("arguments", f"{name}: the inputs split over the ranks have different lengths {sorted(split)}")
@@ -299,8 +313,9 @@ class Server:
             split = split if split is not None else held["split"]
         elif handle is not None and any(s.reusable for s in op.inputs):
             kept = {s.name: inputs[s.name] for s in op.inputs if s.reusable}
+            # with each array, what a reuse must agree with: dtype, global shape and the axis its slabs were cut along
             self.held[handle] = {"arrays": kept, "split": split,
-                                 "shapes": {d.name: d.dims for d in arrays if d.name in kept}}
+                                 "kept": {d.name: (d.code, d.dims, specs[d.name].axis) for d in arrays if d.name in kept}}
         outputs = op.run(metadata, inputs) or {}
         # an output split over the ranks is gathered (present on every rank or on none: the operation decides from the
         # request); one that is not comes from rank 0 alone, and the other ranks may leave it out
@@ -326,7 +341,7 @@ class Server:
         if missing:
             raise RuntimeError(f"{name} returned no {missing}")
         if rank0:
-            values = [np.asarray(v, dtype=P.DTYPES[spec.code]) for spec, v in zip(present, gathered)]
+            values = [np.asarray(v) for v in gathered]                  # converted a chunk at a time as they are sent
             frame = P.Frame(P.RESPONSE, name, arrays=[P.ArrayDescriptor(s.name, s.code, v.shape)
                                                       for s, v in zip(present, values)], request_id=request_id)
             P.write_frame(stream, frame, values)

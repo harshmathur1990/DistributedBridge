@@ -71,8 +71,9 @@ same index order. Requests are one at a time; calls from several tasks are seria
 
 **Reused inputs.** A request with `inputs_name = "set"` lets the worker keep its `reusable` inputs under that name. A
 later request with `reuse_inputs = true` and the same name leaves them out, and the operation receives the very same
-objects it received before, so it can tell by identity (`is`) that two requests share their inputs. Only the client
-knows whether the inputs are unchanged; the worker checks only their shapes.
+objects it received before, so it can tell by identity (`is`) that two requests share their inputs. Another operation
+may reuse them too, if it declares those inputs alike (name, dtype, number of dimensions, axis); otherwise the worker
+refuses the request. Only the client knows whether the inputs are unchanged; the worker checks what it kept them as.
 
 ## Failures
 
@@ -84,6 +85,10 @@ knows whether the inputs are unchanged; the worker checks only their shapes.
 | the operation raised, or a rank died | `WorkerError` with `fatal = true`, or the closed connection | has stopped; the client is closed |
 | no answer within `timeout` seconds | an error; the connection is closed | stops when it finds the connection closed |
 
+A fatal error ends the failing rank at once, without waiting for the others (they may be waiting in a collective it
+will not join): the launcher (`torchrun`, `srun --kill-on-bad-exit`) ends them. Only a shutdown, or a connection the
+client closed between requests, makes every rank wait for the others before the worker exits.
+
 A refusal is decided on every rank alike, from the same broadcast description of the request, before any data moves.
 The worker then reads and drops the payloads, so the connection stays in step.
 
@@ -93,11 +98,13 @@ The worker then reads and drops the payloads, so the connection stays in step.
 `directory`, and passes it a fresh secret token and a port file through the environment (`BRIDGE_WORKER_TOKEN`,
 `BRIDGE_WORKER_PORT_FILE`, `BRIDGE_WORKER_PORT`); `environment()` reads them in Python. The worker binds a free port and
 writes it to the port file, which the client waits for, so no port has to be found free first. A worker that exits, or
-does not answer within `timeout` seconds, is stopped and the launch throws. `connect_worker(host, port; token, ...)`
+does not answer within `timeout` seconds (also one that accepts the connection but never answers the handshake), is
+stopped and the launch throws. `connect_worker(host, port; token, ...)`
 connects to a worker started some other way (for example by a batch script on GPU nodes).
 
 `close(worker; timeout)` sends a shutdown, which the worker acknowledges before every rank leaves; then it waits for
-the worker's process, terminates it after `timeout` seconds and kills it 10 s later. It returns the problems it met,
+the worker's process. `timeout` seconds bound both the acknowledgment and the wait (a worker that never acknowledges
+does not hold the client); then the process is terminated, and killed 10 s later. It returns the problems it met,
 and never throws. A worker whose client closes the connection between requests stops too.
 
 `worker_memory(worker)` returns every rank's memory (on a GPU rank: peak allocated since the last call, reserved, the
@@ -133,4 +140,7 @@ dtype, refusals, reused inputs, the memory request, shutdown and a failing opera
 (the regression's `integration` part) runs the Julia client against `tests/worker_fixture.py`, on one process and on
 three gloo ranks under `torchrun`: round trips (an array larger than the conversion chunk, conversions both ways,
 binary metadata), refusals, reused inputs and their identity, optional outputs, the memory request, allocations that do
-not grow with the array, a timeout, a failing operation, a rank that dies and a rejected token.
+not grow with the array, a timeout, an operation that fails on one rank while the others wait in the gather, a rank
+that dies, a rejected token, and workers that never answer the handshake or the shutdown (`tests/worker_hang.py`).
+`tests/test_worker.py` also checks reuse across operations and that a C-ordered output is sent without a copy of
+itself.

@@ -230,7 +230,8 @@ end
 
 Connects to a worker at `host:port` (with `port = 0`, the port the worker writes to `port_file`, waited for) and runs
 the handshake with `token`, retrying until `timeout` seconds have passed, or until `process` (the worker's launcher,
-if this process started it) has exited. The client takes `process` and `log` (an open stream) and closes them with
+if this process started it) has exited. The deadline bounds every wait: a connection attempt, and a worker that accepts
+the connection but never answers the handshake. The client takes `process` and `log` (an open stream) and closes them with
 itself. A refused handshake (another token, no common protocol version) throws a [`WorkerError`](@ref).
 """
 function connect_worker(host::AbstractString, port::Integer; token::AbstractString, timeout::Real = 180,
@@ -247,19 +248,57 @@ function connect_worker(host::AbstractString, port::Integer; token::AbstractStri
             p = something(tryparse(Int, text), 0)
         end
         if p > 0
-            socket = try
-                Sockets.connect(host, p)
+            socket = Sockets.TCPSocket()
+            connected = try
+                _within(socket, deadline - time(), "connecting to the worker") do
+                    Sockets.connect(socket, host, p)
+                end
+                true
             catch exception
-                exception isa Base.IOError || rethrow()
-                last_problem = sprint(showerror, exception); nothing
+                exception isa Base.IOError || exception isa _Timeout || rethrow()
+                last_problem = sprint(showerror, exception)
+                isopen(socket) && close(socket)
+                false
             end
-            socket === nothing || return _handshake(socket, token, process, log)
+            if connected
+                try
+                    return _within(() -> _handshake(socket, token, process, log), socket, deadline - time(),
+                                   "the worker's answer to the handshake")
+                catch exception
+                    exception isa _Timeout || rethrow()
+                    error("timed out after $timeout s connecting to the worker at $host:$p: " *
+                          sprint(showerror, exception))
+                end
+            end
         else
             last_problem = "the worker has not reported its port in $port_file"
         end
         sleep(0.2)
     end
     error("timed out after $timeout s connecting to the worker at $host:$port: $last_problem")
+end
+
+"""A wait on a worker's socket that took longer than its deadline (the socket has been closed)."""
+struct _Timeout <: Exception
+    what::String
+    seconds::Float64
+end
+Base.showerror(io::IO, e::_Timeout) = print(io, e.what, ": no answer within ", round(e.seconds; digits = 1), " s")
+
+# f(), with `socket` closed once `seconds` have passed: a read, write or connection blocked on it then fails, and that
+# failure is reported as a _Timeout
+function _within(f, socket, seconds::Real, what::AbstractString)
+    seconds > 0 || (isopen(socket) && close(socket); throw(_Timeout(what, 0.0)))
+    fired = Ref(false)
+    timer = Timer(_ -> (fired[] = true; close(socket)), seconds)
+    try
+        return f()
+    catch exception
+        fired[] && !(exception isa WorkerError) && throw(_Timeout(what, Float64(seconds)))
+        rethrow()
+    finally
+        close(timer)
+    end
 end
 
 function _handshake(socket, token, process, log)
@@ -441,14 +480,21 @@ function worker_memory(w::WorkerClient)
     lock(w.lock) do
         w.open || throw(ArgumentError("the worker client is closed"))
         w.next_id += 1
-        _put_head(w.head, _REQUEST, 0x00, w.next_id, "bridge.memory", NamedTuple(), ())
-        write(w.socket, take!(w.head)); flush(w.socket)
-        frame = _read_frame(w.socket)
-        frame.kind == _ERROR && throw(WorkerError(frame.name, string(get(frame.metadata, "message", "")),
-                                                  (frame.flags & _FATAL) != 0))
         columns = Dict{Symbol,Vector{Int64}}()
-        for (array, T, dims) in frame.arrays
-            columns[array] = _read_payload!(w, Vector{Int64}(undef, prod(dims)), T, prod(dims))
+        frame = try
+            _put_head(w.head, _REQUEST, 0x00, w.next_id, "bridge.memory", NamedTuple(), ())
+            write(w.socket, take!(w.head)); flush(w.socket)
+            frame = _read_frame(w.socket)
+            frame.kind == _ERROR && throw(WorkerError(frame.name, string(get(frame.metadata, "message", "")),
+                                                      (frame.flags & _FATAL) != 0))
+            for (array, T, dims) in frame.arrays
+                columns[array] = _read_payload!(w, Vector{Int64}(undef, prod(dims)), T, prod(dims))
+            end
+            frame
+        catch exception
+            # a refusal leaves the worker serving; anything else (a fatal error, a broken connection) ends the client
+            exception isa WorkerError && !exception.fatal || _fail!(w)
+            rethrow()
         end
         hosts = split(frame.metadata["hosts"], ',')
         [(host = String(hosts[i]), local_rank = Int(columns[:local_rank][i]), peak = Int(columns[:peak][i]),
@@ -459,27 +505,31 @@ end
 """
     close(worker; timeout = 60) -> Vector{String}
 
-Asks the worker to stop (SHUTDOWN, answered BYE), closes the connection, and waits up to `timeout` seconds for the
-worker's process (if this client started it); then terminates it, and kills it 10 s later. Returns the problems met
+Asks the worker to stop (SHUTDOWN, answered BYE), closes the connection, and waits for the worker's process (if this
+client started it); `timeout` seconds bound both the answer and the wait, after which the process is terminated, and
+killed 10 s later. Returns the problems met
 (empty when the worker stopped as asked); never throws. Safe to call more than once.
 """
 function Base.close(w::WorkerClient; timeout::Real = 60)
     problems = String[]
+    deadline = time() + timeout
     lock(w.lock) do
         if w.open
             w.open = false
             try
-                _put_head(w.head, _SHUTDOWN, 0x00, 0, "", NamedTuple(), ())
-                write(w.socket, take!(w.head)); flush(w.socket)
-                frame = _read_frame(w.socket)
-                frame.kind == _BYE || push!(problems, "the worker answered the shutdown with frame kind $(frame.kind)")
+                _within(w.socket, timeout, "the worker's answer to the shutdown") do
+                    _put_head(w.head, _SHUTDOWN, 0x00, 0, "", NamedTuple(), ())
+                    write(w.socket, take!(w.head)); flush(w.socket)
+                    frame = _read_frame(w.socket)
+                    frame.kind == _BYE || push!(problems, "the worker answered the shutdown with frame kind $(frame.kind)")
+                end
             catch exception
                 push!(problems, "the shutdown request failed: " * sprint(showerror, exception))
             end
         end
         isopen(w.socket) && close(w.socket)
         if w.process !== nothing
-            problem = _stop(w.process, Float64(timeout))
+            problem = _stop(w.process, max(deadline - time(), 0.0))
             problem === nothing || push!(problems, problem)
         end
         if w.log !== nothing

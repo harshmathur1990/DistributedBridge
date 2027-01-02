@@ -34,7 +34,8 @@ linear order (the first index fastest), little-endian, `prod(dims) × size` byte
 so a reader can check it before reading. An array of zero elements has no payload. Names are unique within a frame.
 
 A frame's header and descriptors are small; a payload can be gigabytes, and each side moves it between the socket and
-the array's own memory, in chunks when the element type is converted, never through a copy of the whole array.
+the array's own memory, in chunks when the element type is converted or the array is not already column-major, never
+through a copy of the whole array.
 
 ## Handshake
 
@@ -62,24 +63,29 @@ the next request.
 Then the inputs are split along their axes over the ranks, the operation runs on every rank with its slabs, and the
 outputs are gathered along their axes to rank 0, which answers RESPONSE with them (an `optional` output the operation did
 not return is absent). A failure once data has moved (in the operation, or a rank's death) is FATAL: rank 0 sends ERROR
-with the FATAL flag if it still can and the worker exits; the client reports the error and treats the worker as closed.
+with the FATAL flag and the request's id if it still can, and the worker exits at once, without waiting for its other
+ranks (which may be waiting in a collective it will not join; the launcher ends them); the client reports the error and
+treats the worker as closed. Only a coordinated end (below) waits for every rank.
 
 **Reused inputs.** With the `REUSE_INPUTS` flag and metadata `inputs` (a string, the client's name for the set), the
 request omits its `reusable` inputs: the worker passes the operation the arrays it kept under that name, the very same
 objects, so an operation can tell by identity that two requests share their inputs. A request that carries its
-reusable inputs with metadata `inputs` keeps them under that name, replacing what it held. Reusing a name the worker does
-not hold, or whose arrays have other shapes than the request declares in metadata `inputs.shapes`, is refused.
+reusable inputs with metadata `inputs` keeps them under that name, replacing what it held, together with each array's
+dtype, global shape and the axis its slabs were cut along. Another operation may reuse them if it declares them alike
+(same name, dtype, number of dimensions and axis). Reusing a name the worker does not hold, or arrays declared otherwise,
+is refused (not FATAL).
 
 ## Shutdown
 
-SHUTDOWN: the worker answers BYE, every rank leaves its loop, and the worker exits. A connection closed by the client
-between requests ends the worker the same way, without BYE. A client that gets no BYE in time stops the worker process
-itself (terminate, then kill).
+SHUTDOWN: the worker answers BYE, every rank leaves its loop, the ranks wait for each other, and the worker exits. A
+connection closed by the client between requests ends the worker the same way, without BYE. A client that gets no BYE
+in time stops the worker process itself (terminate, then kill).
 
 ## Timeouts
 
-The client bounds the connection (a launch that never reports its port, or never answers HELLO) and, optionally, each
-request: a request not answered in time closes the connection, which ends the worker. The worker's ranks wait between
+The client bounds the connection (a launch that never reports its port, a connection attempt, a worker that accepts the
+connection but never answers HELLO), the shutdown (a worker that never answers BYE) and, optionally, each request: a
+wait that outlasts its deadline closes the connection, which ends the worker. The worker's ranks wait between
 requests without a limit (a client may work for hours between requests); a rank that dies takes the launcher's other
 ranks with it (the launcher's business: `srun --kill-on-bad-exit`, torchrun).
 

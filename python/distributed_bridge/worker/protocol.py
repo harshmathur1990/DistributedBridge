@@ -182,18 +182,27 @@ class Reader:
             remaining -= n
 
 
+CHUNK_ELEMENTS = 1 << 21          # a converted or reordered payload moves this many elements at a time
+
+
 def write_frame(stream, frame, payloads=()):
-    """Sends a frame and its payloads (arrays matching its descriptors, in order). An array already little-endian and
-    column-major is sent from its own memory; any other is converted once."""
+    """Sends a frame and its payloads (arrays matching its descriptors, in order). An array already of the descriptor's
+    dtype and column-major is sent from its own memory; any other (another dtype, C order, a strided view) is converted
+    and reordered a chunk at a time, so nothing the size of the array is allocated."""
     stream.sendall(encode_head(frame))
     for descriptor, value in zip(frame.arrays, payloads):
-        array = np.asarray(value, dtype=descriptor.dtype)
+        array = np.asarray(value)
         if array.shape != descriptor.dims:
             raise ValueError(f"array {descriptor.name!r} of shape {array.shape} for {descriptor}")
-        if not array.flags.f_contiguous:
-            array = np.asfortranarray(array)
-        if array.size:
+        if array.size == 0:
+            continue
+        if array.dtype == descriptor.dtype and array.flags.f_contiguous:
             stream.sendall(memoryview(array.reshape(-1, order="F")).cast("B"))
+            continue
+        chunks = np.nditer(array, flags=["external_loop", "buffered"], op_flags=[["readonly"]], order="F",
+                           op_dtypes=[descriptor.dtype], casting="unsafe", buffersize=CHUNK_ELEMENTS)
+        for chunk in chunks:
+            stream.sendall(memoryview(np.ascontiguousarray(chunk)).cast("B"))
 
 
 def describe(name, value):

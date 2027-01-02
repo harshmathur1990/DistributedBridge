@@ -55,4 +55,6 @@ class TorchRanks:
         return entry
 
     def finish(self):
+        """After a coordinated shutdown only (Server.serve never calls it after a fatal error): every rank waits for the
+        others before the process groups are destroyed."""
         dist.barrier()

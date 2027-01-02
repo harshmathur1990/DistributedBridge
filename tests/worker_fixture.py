@@ -43,7 +43,9 @@ def operations(ranks):
         return {}
 
     def fail(metadata, inputs):
-        raise ValueError("the operation failed on purpose")
+        if ranks.rank == metadata.get("rank", ranks.rank):
+            raise ValueError("the operation failed on purpose")
+        return {"z": inputs["x"]}                   # the others go on to the gather
 
     return {
         "scale": Operation([ArraySpec("x", "float64", 3, axis=2)], [ArraySpec("y", "float64", 3, axis=2)], scale,
@@ -55,7 +57,7 @@ def operations(ranks):
                            [ArraySpec("i", "int32", 1), ArraySpec("u", "uint8", 1)], types),
         "wait": Operation([], [], wait),
         "die": Operation([], [], die),
-        "fail": Operation([], [], fail),
+        "fail": Operation([ArraySpec("x", "int32", 2, axis=2)], [ArraySpec("z", "int32", 2, axis=2)], fail),
     }
 
 

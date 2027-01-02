@@ -3,6 +3,7 @@ handshake (token, versions, the announced operations), round trips of every dtyp
 metadata, refusals that leave the worker serving (unknown operation, missing, extra or mistyped arrays, the operation's
 own validation, reuse of inputs not held), reused inputs passed as the very same objects, optional outputs, the memory
 request, shutdown, a connection closed between requests, and a fatal failure inside an operation."""
+import hashlib
 import socket
 import struct
 import threading
@@ -91,7 +92,14 @@ class WorkerTest(unittest.TestCase):
                                      ArraySpec("b", "float32", 2, axis=2)],
                                     [ArraySpec("c", "float32", 2, axis=2), ArraySpec("d", "float32", 2, axis=2,
                                                                                     optional=True)], product),
-               "fail": Operation([], [ArraySpec("z", "int32", 1)], lambda m, i: 1 / 0)}
+               "fail": Operation([], [ArraySpec("z", "int32", 1)], lambda m, i: 1 / 0),
+               # reuses product's kept "a": compatible (float32, 2 dimensions, axis 2) or not (int64, 1 dimension)
+               "sum": Operation([ArraySpec("a", "float32", 2, axis=2, reusable=True)],
+                                [ArraySpec("s", "float64", 1)], lambda m, i: {"s": np.array([i["a"].sum()])}),
+               "other": Operation([ArraySpec("a", "int64", 1, reusable=True)], [ArraySpec("s", "int64", 1)],
+                                  lambda m, i: {"s": i["a"]}),
+               "moved": Operation([ArraySpec("a", "float32", 2, axis=1, reusable=True)], [ArraySpec("s", "float64", 1)],
+                                  lambda m, i: {"s": np.array([0.0])})}
         return ops, seen
 
     def test_handshake_and_round_trips(self):
@@ -161,6 +169,14 @@ class WorkerTest(unittest.TestCase):
         np.testing.assert_array_equal(values["c"], 3 * a * b)
         self.assertNotIn("d", values)                   # an optional output not returned
         self.assertEqual([x.name for x in head.arrays], ["c"])
+        # another operation may reuse them when it declares them alike (dtype, dimensions, split axis); otherwise the
+        # reuse is refused and the worker keeps serving
+        self.assertEqual(client.request("sum", [], {"inputs": "h"}, reuse=True)[1]["s"].tolist(), [float(a.sum())])
+        for name, needle in (("other", "int64"), ("moved", "axis=1")):
+            with self.subTest(operation=name):
+                head, _ = client.request(name, [], {"inputs": "h"}, reuse=True)
+                self.assertEqual((head.kind, head.name, head.flags), (P.ERROR, "reuse", 0))
+                self.assertIn(needle, head.metadata["message"])
         # sending the inputs again replaces what is kept
         client.request("product", [("a", a + 1), ("b", b)], {"inputs": "h"})
         self.assertIsNot(seen["a"], kept)
@@ -190,11 +206,29 @@ class WorkerTest(unittest.TestCase):
     def test_a_failing_operation_is_fatal(self):
         ops, _ = self.operations()
         client = Client(self.start(ops))
+        client.request("scale", [("x", np.ones((1, 1, 1)))], {"factor": 1.0})
         head, _ = client.request("fail")
         self.assertEqual((head.kind, head.flags & P.FATAL, head.name), (P.ERROR, P.FATAL, "ZeroDivisionError"))
+        self.assertEqual(head.request_id, 2)          # the request that failed
         client.close()
         self.finish()
         self.assertIsInstance(self.outcome.get("error"), ZeroDivisionError)
+
+    def test_outputs_are_sent_in_bounded_memory(self):
+        """A C-ordered output, or one of another dtype, is reordered and converted a chunk at a time, not copied whole."""
+        import tracemalloc
+        value = np.arange(6 * 10**6, dtype=np.float64).reshape(3000, 2000)         # 48 MB, C order
+        for dtype in ("float64", "float32"):
+            with self.subTest(dtype=dtype):
+                sink = _Sink()
+                frame = P.Frame(P.RESPONSE, "x", arrays=[P.ArrayDescriptor("v", P.CODES[dtype], value.shape)])
+                tracemalloc.start()
+                P.write_frame(sink, frame, [value])
+                peak = tracemalloc.get_traced_memory()[1]
+                tracemalloc.stop()
+                self.assertLess(peak, 40 * 2**20)       # chunks of 2^21 elements, never the whole array
+                expected = hashlib.sha256(P.encode_head(frame) + value.astype(dtype).tobytes(order="F"))
+                self.assertEqual(sink.digest.hexdigest(), expected.hexdigest())
 
     def test_operation_contracts(self):
         with self.assertRaises(ValueError):
@@ -207,12 +241,24 @@ class WorkerTest(unittest.TestCase):
             Operation([ArraySpec("x", "float32", 1, optional=True)], [], None)
         with self.assertRaises(ValueError):
             Server(TOKEN, {"bridge.memory": Operation([], [], None)})
+        with self.assertRaises(ValueError):                     # a split output with no split input to size it
+            Operation([ArraySpec("x", "float32", 1)], [ArraySpec("y", "float32", 1, axis=1)], None)
         with self.assertRaises(P.ProtocolError):
             P.Reader(_Bytes(b"XXXX" + bytes(12))).head()
         # a byte length that disagrees with the dimensions is refused before any payload is read
         frame = P.encode_head(P.Frame(P.REQUEST, "x", arrays=[P.ArrayDescriptor("v", 1, (2, 2))]))
         with self.assertRaises(P.ProtocolError):
             P.Reader(_Bytes(frame[:-8] + struct.pack("<Q", 15))).head()
+
+
+class _Sink:
+    """A stream that keeps only a hash of what is sent (so that it holds no copy of it)."""
+
+    def __init__(self):
+        self.digest = hashlib.sha256()
+
+    def sendall(self, data):
+        self.digest.update(data)
 
 
 class _Bytes:

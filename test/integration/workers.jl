@@ -102,11 +102,16 @@ launch(; env = environment) = launch_worker(command; host = "127.0.0.1", directo
     close(w; timeout = 5)
     @test !process_running(w.process)
 
-    # an operation that fails: a fatal error, the client is closed
+    # an operation that fails: a fatal error, the client is closed; on several ranks it fails on the last one only, the
+    # others going on to the gather: the failing rank exits at once (no final barrier), and the launcher ends the others
     w = launch()
-    e = try execute!(NamedTuple(), w, :fail, NamedTuple()); nothing catch err; err end
-    @test e isa WorkerError && e.fatal && e.kind == "ValueError" && !isopen(w)
-    close(w; timeout = 20)
+    z = zeros(Int32, 1, 4ranks)
+    started = time()
+    e = try execute!((z = z,), w, :fail, (x = z,); metadata = (rank = ranks - 1,), timeout = 300); nothing
+    catch err; err end
+    @test e !== nothing && !isopen(w) && time() - started < 120
+    ranks == 1 && @test e isa WorkerError && e.fatal && e.kind == "ValueError"
+    close(w; timeout = 60)
     @test !process_running(w.process)
 
     # a worker rank that dies (the last one): the client reports it instead of waiting
@@ -116,6 +121,22 @@ launch(; env = environment) = launch_worker(command; host = "127.0.0.1", directo
     @test e !== nothing && !isopen(w)
     close(w; timeout = 20)
     @test !process_running(w.process)
+
+    # a worker that accepts the connection but never answers the handshake: the launch gives up at its deadline and
+    # stops it; one that never answers the shutdown: close gives up at its deadline, then terminates it
+    if ranks == 1
+        hang = joinpath(repository, "tests", "worker_hang.py")
+        started = time()
+        e = try launch_worker(`$python $hang handshake`; host = "127.0.0.1", directory, name = "hang", timeout = 5,
+                              environment); nothing catch err; err end
+        @test e isa ErrorException && occursin("handshake", sprint(showerror, e)) && time() - started < 30
+        w = launch_worker(`$python $hang shutdown`; host = "127.0.0.1", directory, name = "hang", timeout = 30,
+                          environment)
+        started = time()
+        problems = close(w; timeout = 3)
+        @test length(problems) == 2 && occursin("shutdown", problems[1]) && !process_running(w.process)
+        @test time() - started < 20
+    end
 
     # a token the worker rejects: the launch fails with the worker's message, and the worker is stopped
     e = try launch(env = (environment..., "BRIDGE_WORKER_TOKEN" => "someone-else")); nothing catch err; err end
