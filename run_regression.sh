@@ -8,13 +8,15 @@
 #   python   tests/ (unittest): the Python package, partitions, slab scatter/gather over    host with PyTorch
 #            gloo and (with GPUs) NCCL. PyTorch is required here: without it the part fails     (and GPUs)
 #            instead of skipping the distributed tests
+#   integration  test/integration/workers.jl: the Julia client against a Python worker        host with Julia
+#            (tests/worker_fixture.py) of 1 process and of 3 gloo ranks under torchrun            and PyTorch
 #
 # usage: ./run_regression.sh OUTPUT_DIR [PART...]        (no PART: every part)
 # Each part writes OUTPUT_DIR/<part>.log; the summary at the end lists PASS/FAIL per part, and the exit status is 0
 # only when every requested part passed. A part still running after REGRESSION_PART_TIMEOUT seconds (3600) is killed
 # and fails (also when the host cannot be reached: ssh itself is bounded). Settings come from the environment, or from a file named by REGRESSION_ENV (sourced first). A part runs
 # on this machine unless its host is given; other hosts are reached by ssh and must see the repository at the same path.
-#   REGRESSION_CPU_HOST, REGRESSION_PYTHON_HOST   hosts of the Julia/MPI parts and of the Python part
+#   REGRESSION_CPU_HOST, REGRESSION_PYTHON_HOST   hosts of the Julia/MPI parts and of the Python and integration parts
 #   REGRESSION_JULIA (julia), REGRESSION_PYTHON (python3)   the interpreters there
 #   REGRESSION_CPU_SETUP, REGRESSION_PYTHON_SETUP (true)    shell commands run first on those hosts (with errexit)
 #   REGRESSION_MPI_TIMEOUT (300)                            seconds per MPI case
@@ -23,7 +25,7 @@
 set -o nounset -o pipefail
 
 output=${1:?usage: run_regression.sh OUTPUT_DIR [PART...]}; shift
-parts=("$@"); [[ ${#parts[@]} -eq 0 ]] && parts=(julia mpi python)
+parts=("$@"); [[ ${#parts[@]} -eq 0 ]] && parts=(julia mpi python integration)
 # the site file and the setup commands run with errexit: any failing command in them stops the regression (a setup
 # command runs through eval, so its status, including that of a failed && list, counts, and a comment in it cannot
 # reach the test command)
@@ -91,9 +93,24 @@ part_python() {
         PYTHONPATH=${repository}/python ${python} -m unittest discover -v -s tests"
 }
 
+# The Julia client launches the Python worker itself: Python gets the Python host's setup through a wrapper, and Julia
+# runs without the library path that setup may set (the site's libraries are not Julia's). The worker runs on CPUs.
+part_integration() {
+    local wrapper=${output}/integration-python.sh
+    printf '#!/bin/bash\nset -e\n%s\nset +e\nexport CUDA_VISIBLE_DEVICES=\nexec %s "$@"\n' "${python_setup}" "${python}" > "${wrapper}"
+    chmod +x "${wrapper}"
+    run "${python_host}" "cd ${repository} && env -u LD_LIBRARY_PATH ${julia} --project=. --startup-file=no \
+            -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()' &&
+        for ranks in 1 3; do
+            echo \"=== integration, \${ranks} rank(s)\"
+            env -u LD_LIBRARY_PATH timeout --kill-after=30 900 ${julia} --project=. --startup-file=no \
+                test/integration/workers.jl ${wrapper} \${ranks} || exit 1
+        done"
+}
+
 pids=()        # indexed like parts (bash 3 has no associative arrays)
 for part in "${parts[@]}"; do
-    declare -F "part_${part}" >/dev/null || { echo "unknown part ${part} (julia mpi python)" >&2; exit 2; }
+    declare -F "part_${part}" >/dev/null || { echo "unknown part ${part} (julia mpi python integration)" >&2; exit 2; }
     echo "starting ${part} -> ${output}/${part}.log"
     "part_${part}" > "${output}/${part}.log" 2>&1 &
     pids+=($!)

@@ -140,20 +140,29 @@ them is consistent with the forward model.
 
 ## 7. The neural network on GPUs
 
-The mixing network runs in a Python job with its own processes, one per GPU. Its rank 0 receives the whole field (from
-the Julia root), cuts it into slabs along one axis, and gives each GPU its slab; the results come back the same way.
+The mixing network runs in a Python job with its own processes, one per GPU: a worker. It registers an operation
+`mix` with the arrays it takes and returns, and the Julia root starts it once and sends it the field on every time step.
+The worker's rank 0 receives the field, splits it along one axis over the GPUs, runs the network on every rank and
+gathers the result back.
 
-```python
-from distributed_bridge.torch import start_process_group, scatter_slabs, gather_slabs
-
-start_process_group(device)
-local = scatter_slabs(whole if rank == 0 else None, shape, axis, device)   # this GPU's slab
-mixed = network(local)
-result = gather_slabs(mixed, shape, axis, device)                          # the whole field on rank 0
+```julia
+worker = launch_worker(`torchrun --nproc_per_node=4 mixing_worker.py`)      # once, on the Julia root
+# on every time step, after gathering the field to the root:
+execute!((mixed = mixed,), worker, :mix, (field = field,); metadata = (dt = dt,))
+close(worker)
 ```
 
-The connection between the Julia root and the Python job (sending the field, running the network, reporting failures)
-is planned for the library; for now the application provides it.
+```python
+def mix(metadata, inputs):
+    return {"mixed": network(inputs["field"], metadata["dt"])}            # this GPU's slab
+
+operations = {"mix": Operation([ArraySpec("field", "float32", 3, axis=2)],
+                               [ArraySpec("mixed", "float32", 3, axis=2)], mix)}
+Server(token, operations, TorchRanks(device)).serve(listener)
+```
+
+A request the worker refuses (a shape its network cannot take) comes back as an error and the worker keeps serving; a
+failure on a GPU stops the worker and the Julia root reports it instead of waiting.
 
 ## 8. Decisions every rank must agree on
 
@@ -181,7 +190,7 @@ end
 | collect or hand out pieces of variable length | `PieceTransferPlan` | [Irregular exchanges and pieces](julia-irregular.md) |
 | add contributions from several ranks reproducibly | `SegmentReducePlan` | [Irregular exchanges and pieces](julia-irregular.md) |
 | spread a field over GPU processes and back | `scatter_slabs`, `gather_slabs` | [Slab scatter and gather](python-slabs.md) |
-| connect the Julia job to the Python job | planned, not available yet | |
+| run Python operations from the Julia job | `launch_worker`, `execute!`; `Server`, `Operation` | [Julia client and Python worker](workers.md) |
 
 ## What the plans have in common
 

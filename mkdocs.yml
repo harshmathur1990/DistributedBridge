@@ -36,6 +36,7 @@ nav:
       - Scatter and gather plans: julia-transfers.md
       - Halo exchange plans: julia-halos.md
       - Irregular exchanges and pieces: julia-irregular.md
+  - Julia client and Python worker: workers.md
   - Python:
       - Slab scatter and gather: python-slabs.md
   - Testing and validation: testing.md

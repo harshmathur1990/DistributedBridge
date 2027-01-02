@@ -247,6 +247,38 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         @test b.tag == a.tag + 1 && c.tag == b.tag + 1
     end
 
+    @testset "worker protocol frames" begin
+        D = DistributedBridge
+        io = IOBuffer()
+        D._put_head(io, D._REQUEST, D._REUSE_INPUTS, 42, "scale",
+                    (factor = Float64(Float32(1e-7)), n = -3, flag = true, name = "é"),
+                    ((:x, Float32, (2, 3)), (:empty, Int64, (0, 4))))
+        write(io, Float32[1 2 3; 4 5 6])                   # the payload, column-major
+        seekstart(io)
+        frame = D._read_frame(io)
+        @test (frame.kind, frame.flags, frame.id, frame.name, frame.version) == (D._REQUEST, D._REUSE_INPUTS, 42, "scale", 1)
+        @test frame.metadata == Dict("factor" => Float64(Float32(1e-7)), "n" => -3, "flag" => true, "name" => "é")
+        @test frame.arrays == [(:x, Float32, [2, 3]), (:empty, Int64, [0, 4])]
+        @test reinterpret(Float32, read(io, 24)) == Float32[1, 4, 2, 5, 3, 6]
+        # the announced contracts
+        arrays = D._parse_arrays("a:float32:2:axis=2:reusable,d:int64:1:optional")
+        @test [(a.name, a.eltype, a.ndims, a.axis, a.reusable, a.optional) for a in arrays] ==
+              [(:a, Float32, 2, 2, true, false), (:d, Int64, 1, 0, false, true)]
+        @test isempty(D._parse_arrays(""))
+        @test_throws ArgumentError D._parse_arrays("a:complex64:1")
+        @test_throws ArgumentError D._parse_arrays("a:float32:1:sideways")
+        # not a frame, a byte length that disagrees with the dimensions, metadata of another type
+        @test_throws ArgumentError D._read_frame(IOBuffer(vcat(Vector{UInt8}("XXXX"), zeros(UInt8, 20))))
+        bad = take!(D._put_head(IOBuffer(), D._REQUEST, 0x00, 1, "x", NamedTuple(), ((:v, Float64, (2,)),)))
+        bad[end-7:end] .= reinterpret(UInt8, [htol(UInt64(15))])
+        @test_throws ArgumentError D._read_frame(IOBuffer(bad))
+        @test_throws ArgumentError D._put_head(IOBuffer(), D._REQUEST, 0x00, 1, "x", (v = [1],), ())
+        @test sprint(showerror, WorkerError("refused", "no", false)) == "worker refused the request (refused): no"
+        # no worker to connect to: the client gives up after its timeout
+        @test_throws ErrorException connect_worker("127.0.0.1", 0; token = "t", timeout = 0.5,
+                                                   port_file = tempname())
+    end
+
     @testset "MPI test harness" begin
         include("mpi/harness.jl")
         # a command that ends, one that fails and one that never ends; the last must be killed and reported
