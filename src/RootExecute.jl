@@ -113,12 +113,17 @@ end
 # The address of `host` (an IP address as it is; a name resolved within `deadline`, an absolute time: the resolver runs
 # in a task of its own, left behind if it outlasts the deadline)
 function _resolve(host::AbstractString, deadline::Float64)
-    address = try Sockets.parseip(host) catch; nothing end
+    address = try parse(Sockets.IPAddr, host) catch; nothing end
     address === nothing || return address
     lookup = @async _lookup(host)
     isfinite(deadline) && timedwait(() -> istaskdone(lookup), max(deadline - time(), 0.001); pollint = 0.01) !== :ok &&
         error("resolving $host took longer than the deadline")
-    return fetch(lookup)
+    try
+        return fetch(lookup)
+    catch exception
+        exception isa TaskFailedException && throw(exception.task.exception)    # the resolver's own error
+        rethrow()
+    end
 end
 
 _close_quietly(socket) = try close(socket) catch end      # a socket whose connection has not started cannot be closed

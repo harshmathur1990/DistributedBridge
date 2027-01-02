@@ -285,6 +285,13 @@ const ALLOWED_DEPENDENCIES = Set(["MPI", "Sockets", "Serialization", "LinearAlge
         @test root_execute(() -> 5, serial_context(); events = (kind, name; data...) -> push!(seen, kind)) == 5
         @test isempty(seen)
         @test_throws ErrorException root_execute(() -> error("failed"), serial_context())
+        # an IP address (v4 or v6) is used as it is, without the resolver (made to fail here); a name goes to it
+        @eval DistributedBridge _lookup(host) = error("the resolver was called for $host")
+        resolve(host) = Base.invokelatest(DistributedBridge._resolve, host, Inf)
+        @test resolve("127.0.0.1") == DistributedBridge.Sockets.ip"127.0.0.1"
+        @test resolve("::1") == DistributedBridge.Sockets.ip"::1"
+        @test_throws ErrorException resolve("localhost")
+        @eval DistributedBridge _lookup(host) = Sockets.getaddrinfo(host)       # the library's definition again
     end
 
     @testset "MPI test harness" begin
